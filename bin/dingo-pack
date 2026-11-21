@@ -398,7 +398,7 @@ def proc_read(pid, name, timeout=None, binary=False):
     def go():
         with open(proc_path(pid, name), "rb" if binary else "r", errors=None if binary else "replace") as f:
             return f.read()
-    st, v = run_timed(go, PROC_READ_TIMEOUT if timeout is None else timeout)
+    st, v = run_timed(go, PROC_READ_TIMEOUT if timeout is None else timeout, key=("read", int(pid), name))
     if st == "timeout" and name in PROC_MEM_FILES:
         p = proc_stat(pid)
         _READ_STUCK[(int(pid), name, p["start"] if p else None)] = True   # never evicted while it may still be in flight
@@ -2097,21 +2097,49 @@ def find_cmd(name):
     return None
 
 
-def run_timed(fn, timeout):
-    """Run fn() in a daemon thread; ('ok', value) | ('error', exc) | ('timeout', None).
-    A call stuck on a dead network mount cannot be interrupted; we just stop waiting."""
+# Checks started by run_timed(key=...) and not back yet: key -> (started, timeout). A key in here
+# is never started a second time (one per kind of check at a time); one past its timeout is a
+# "stuck probe" - its thread sits in the kernel and nothing we do will bring it back sooner.
+_INFLIGHT = {}
+_SKIPPED = {}           # key -> rounds skipped because the previous one had not come back
+
+
+def run_timed(fn, timeout, key=None):
+    """Run fn() in a daemon thread; ('ok', value) | ('error', exc) | ('timeout', None) | ('busy', None).
+    A call stuck on a dead network mount cannot be interrupted; we just stop waiting.
+    With `key`: while the previous call with that key is still running, nothing new is started
+    ('busy'), so a check that hangs costs one thread, not one per round."""
     import threading
     box = {}
+    if key is not None:
+        if key in _INFLIGHT:
+            _SKIPPED[key] = _SKIPPED.get(key, 0) + 1
+            return ("busy", None)
+        _INFLIGHT[key] = (now(), float(timeout))
 
     def go():
         try:
             box["v"] = ("ok", fn())
         except Exception as e:      # noqa: BLE001
             box["v"] = ("error", e)
+        finally:
+            if key is not None:
+                _INFLIGHT.pop(key, None)
     th = threading.Thread(target=go, daemon=True)
     th.start()
     th.join(timeout)
     return box.get("v", ("timeout", None))
+
+
+def stuck_probes():
+    """Keys of checks that went past their timeout and have still not come back."""
+    t = now()
+    return [k for k, (t0, to) in list(_INFLIGHT.items()) if t - t0 > to]
+
+
+def stuck_probe_pids(keys):
+    """The pids the stuck probes were reading (keys ('read', pid, file) / ('cwd', pid))."""
+    return sorted({k[1] for k in keys if isinstance(k, tuple) and len(k) > 1 and isinstance(k[1], int)})
 
 
 DMESG_RE = re.compile(r"^\[(\w{3} \w{3}\s+\d+ \d\d:\d\d:\d\d \d{4})\]\s*(.*)$")
@@ -4625,7 +4653,7 @@ def watch_config(cfg=None, total=None):
     cfg = cfg if cfg is not None else config()
     w = dict(cfg.get("watch") or {})
     for k in ("warn", "stop", "kill", "interval", "min_target", "grow_warn", "grow_window", "unowned", "resume_hold",
-              "stall_h", "stall_every", "stuck_secs", "stuck_net_secs", "stuck_heavy", "stuck_scan_max", "crash_max", "crash_window",
+              "stall_h", "stall_every", "stuck_secs", "stuck_net_secs", "stuck_heavy", "stuck_scan_max", "stuck_probe_max", "slow_interval", "crash_max", "crash_window",
               "respawn_delay", "odd_max", "odd_window"):
         e = os.environ.get("DINGO_WATCH_" + k.upper())
         if e:
@@ -4669,6 +4697,11 @@ def watch_config(cfg=None, total=None):
         # most D at once on a normal day was 36; the pile-ups were 526-813, 2 710 and 5 071. 200 x a few stat reads each keeps one scan well under a second.
         "stuck_heavy": int(float(w.get("stuck_heavy", 200))),
         "stuck_scan_max": int(float(w.get("stuck_scan_max", 200))),
+        # stuck_probe_max of this watch's own reads past their timeout and not back (their threads
+        # sit in the kernel behind a process in D): scan every slow_interval s instead of `interval`
+        # until they come back, so the guard does not add load to a jammed kernel.
+        "stuck_probe_max": int(float(w.get("stuck_probe_max", 3))),
+        "slow_interval": float(w.get("slow_interval", 30)),
         # watch --respawn (what --daemon starts): restart a watch that died, after respawn_delay s;
         # crash_max deaths within crash_window s is a crash loop - stop and say so. Once the watch
         # segfaulted about once a minute for two hours; 5 in 10 min is faster than any benign restart.
@@ -4909,6 +4942,8 @@ class Watcher:
         self.level = "ok"
         self.resumes = {}         # "pid:start" -> automatic resumes so far; survives pause cycles and restarts
         self.blocked = {}         # pid -> processes in state D that we refused to read
+        self.throttle = None      # set while our own probes are stuck: {"since", "pids", "n", "msg"}
+        self.cur_interval = wc["interval"]
         old = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
         for r in old.get("stopped") or []:   # a restarted watch keeps track of what it paused
             if pid_alive(r.get("pid"), r.get("start")) and (proc_info(r["pid"]) or ("", ""))[1] == "T":
@@ -4944,7 +4979,7 @@ class Watcher:
         if not force and t - getattr(self, "stall_t", 0) < every:
             return None
         self.stall_t = t
-        st, r = run_timed(lambda: save_roster(quiet=True) or load_roster(), 30)
+        st, r = run_timed(lambda: save_roster(quiet=True) or load_roster(), 30, key="roster")
         if st != "ok" or not r:
             return None
         return self.check_stalls(r)
@@ -5232,7 +5267,8 @@ class Watcher:
                     break
         self.level = level
         top = sorted(sessions.items(), key=lambda kv: -kv[1]["rss"])[:12]
-        status = {"t": t, "pid": self.me, "interval": wc["interval"], "dry_run": self.dry, "level": level,
+        self.check_throttle()
+        status = {"t": t, "pid": self.me, "interval": self.cur_interval, "throttle": self.throttle, "dry_run": self.dry, "level": level,
                   "total": total, "avail": avail, "thresholds": {k: wc[k] for k in ("warn", "stop", "kill")},
                   "sessions": [{"session": k, "rss": v["rss"], "procs": v["n"], "max": v["max"],
                                 "top_pid": v["top"], "top_cmd": proc_cmdline(v["top"])[:80] if v["top"] else ""}
@@ -5257,6 +5293,28 @@ class Watcher:
             pass
         return status
 
+    def check_throttle(self):
+        """Slow down while stuck_probe_max of our own reads are stuck in the kernel; back to normal
+        once they have come back (the process left state D)."""
+        wc, keys = self.wc, stuck_probes()
+        if len(keys) >= max(1, wc["stuck_probe_max"]):
+            pids = stuck_probe_pids(keys)
+            who = ", ".join(f"pid {p}" for p in pids[:5]) or "a check"
+            msg = (f"watch slowed to every {wc['slow_interval']:g} s: {len(keys)} of its reads are stuck "
+                   f"({who} in D) - not reading {'them' if len(pids) > 1 else 'it'} again")
+            first = self.throttle is None
+            self.throttle = {"since": (self.throttle or {}).get("since") or now(), "pids": pids,
+                             "n": len(keys), "skipped": sum(_SKIPPED.values()), "msg": msg}
+            self.cur_interval = max(wc["interval"], wc["slow_interval"])
+            if first:
+                self.event("watch-slowed", pids=pids, n=len(keys), msg=msg)
+        elif self.throttle is not None:
+            msg = (f"watch back to every {wc['interval']:g} s: the stuck reads came back "
+                   f"(slowed for {now() - self.throttle['since']:.0f} s)")
+            self.throttle = None
+            self.cur_interval = wc["interval"]
+            self.event("watch-normal", msg=msg)
+
     def members(self, pids, procs):
         """Pause-record members, with the start time and owner seen in this scan (not re-read later)."""
         return [member(q, procs[q]["start"], procs[q]["uid"]) if q in procs and procs[q].get("start") is not None
@@ -5269,7 +5327,7 @@ class Watcher:
 
     def pause(self, pr, pids, why, reason, procs=None):
         cmd = proc_cmdline(pr["pid"])
-        st, v = run_timed(lambda: os.readlink(f"/proc/{pr['pid']}/cwd"), 0.3)
+        st, v = run_timed(lambda: os.readlink(f"/proc/{pr['pid']}/cwd"), 0.3, key=("cwd", int(pr["pid"])))
         cwd = v if st == "ok" and isinstance(v, str) else ""
         procs = procs or {}
         ms = self.members(pids, procs)
@@ -5310,7 +5368,7 @@ class Watcher:
 
     def kill(self, pr, pids, avail, procs):
         cmd = proc_cmdline(pr["pid"])
-        st, v = run_timed(lambda: os.readlink(f"/proc/{pr['pid']}/cwd"), 0.3)
+        st, v = run_timed(lambda: os.readlink(f"/proc/{pr['pid']}/cwd"), 0.3, key=("cwd", int(pr["pid"])))
         cwd = v if st == "ok" and isinstance(v, str) else ""
         mem = sum(procs[q]["rss"] for q in pids if q in procs)
         if not self.dry:
@@ -5512,6 +5570,8 @@ def watch_summary_lines():
         else:
             lines.append(f"watch: running (pid {pid}, scan {age:.0f} s ago, level {st.get('level')}"
                          f"{', dry run' if st.get('dry_run') else ''})")
+        if (st.get("throttle") or {}).get("msg"):
+            lines.append("  " + st["throttle"]["msg"])
         blocked = [b for b in st.get("blocked") or [] if not b.get("net")]
         if st.get("blocked_net"):
             lines.append(f"  {st['blocked_net']} in D waiting on a network / 9p disk (slow I/O; alerted only past stuck_net_secs)")
@@ -5965,7 +6025,7 @@ def cmd_watch(args):
         n += 1
         if args.once or (args.scans and n >= args.scans):
             break
-        t_end = now() + wc["interval"]
+        t_end = now() + w.cur_interval
         while not stop["now"] and now() < t_end:
             time.sleep(min(0.2, wc["interval"]))
     if w.stopped and not args.once:
@@ -6272,7 +6332,119 @@ def main(argv=None):
           "adapter": cmd_adapter, "watch": cmd_watch, "session": cmd_session, "stuck": cmd_stuck}.get(args.sub)
     if not fn:
         return cmd_overview(args)
+    if args.sub in BOUNDED_CMDS and not os.environ.get("DINGO_CLI_CHILD"):
+        return bounded_cli(args.sub, fn, args)
     return fn(args)
+
+
+# `who` and `stuck` read /proc. A read stuck behind a process in state D cannot be interrupted, and a
+# process with such a thread cannot even exit - so the caller would hang with it. These two run in a
+# forked child; the parent relays its output and gives up after DINGO_CLI_TIMEOUT s with
+# "cannot read, pid X is stuck in D", leaving the child behind. While that child is still stuck, the
+# next call does not fork another (one lock per command), so repeated calls cannot pile up.
+BOUNDED_CMDS = ("who", "stuck")
+
+
+def stuck_hint():
+    """Pids in D from the watch's last scan (status.json is a plain file: no /proc read)."""
+    st = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
+    rows = [b for b in st.get("blocked") or [] if not b.get("net")] or list(st.get("blocked") or [])
+    pids = [f"pid {b['pid']} {b.get('comm') or ''}".strip() for b in rows[:3]]
+    pids += [f"pid {p}" for p in ((st.get("throttle") or {}).get("pids") or []) if f"pid {p}" not in " ".join(pids)]
+    return ", ".join(pids[:4])
+
+
+def bounded_cli(name, fn, args):
+    import fcntl
+    import select
+    timeout = float(os.environ.get("DINGO_CLI_TIMEOUT", "20"))
+    lock_path = os.path.join(sub_dir("watch"), f"cli-{name}.lock")
+    lk = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            old = os.pread(lk, 32, 0).decode(errors="replace").strip()
+        except OSError:
+            old = "?"
+        hint = stuck_hint()
+        eprint(f"dingo-pack {name}: an earlier `dingo-pack {name}` (pid {old}) is still stuck reading /proc"
+               + (f" behind {hint} in D" if hint else "") + "; not starting another. "
+               "Read only /proc/<pid>/stat until it clears.")
+        return 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    r, w = os.pipe()
+    er, ew = os.pipe()
+    pid = os.fork()
+    if pid == 0:                                   # child: keeps the lock until it really exits
+        try:
+            os.close(r)
+            os.close(er)
+            os.ftruncate(lk, 0)
+            os.pwrite(lk, str(os.getpid()).encode(), 0)
+            # Hold none of the caller's descriptors: a caller reading our stdout / stderr to EOF
+            # (a hook, `$(...)`) must not wait on a child that is stuck.
+            dn = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(dn, 0)
+            os.close(dn)
+            os.dup2(w, 1)
+            os.dup2(ew, 2)
+            os.close(w)
+            os.close(ew)
+            sys.stdout = os.fdopen(1, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
+            sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
+            os.environ["DINGO_CLI_CHILD"] = "1"
+            rc = fn(args)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+        except BaseException as e:                 # noqa: BLE001
+            sys.stderr.write(f"dingo-pack {name}: {e!r}\n")
+            rc = 1
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os.close(1)                            # EOF for the parent even if a reader thread is stuck
+            os.close(2)
+            os._exit(rc if isinstance(rc, int) else 0)
+    os.close(w)
+    os.close(ew)
+    os.close(lk)
+    end = now() + timeout
+    sinks = {r: sys.stdout, er: sys.stderr}
+    while sinks:
+        left = end - now()
+        if left <= 0:
+            break
+        ready, _, _ = select.select(list(sinks), [], [], left)
+        for fd in ready:
+            chunk = os.read(fd, 65536)
+            sink = sinks[fd]
+            if not chunk:
+                os.close(fd)
+                del sinks[fd]
+                continue
+            if hasattr(sink, "buffer"):
+                sink.buffer.write(chunk)
+            else:
+                sink.write(chunk.decode(errors="replace"))
+            sink.flush()
+    if not sinks:
+        for _ in range(int(max(1.0, min(5.0, end - now())) / 0.05)):
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8
+            time.sleep(0.05)
+        return EXIT_OK                             # output is complete; its exit hangs on a stuck read
+    for fd in sinks:
+        os.close(fd)
+    hint = stuck_hint()
+    eprint(f"dingo-pack {name}: cannot read /proc within {timeout:g} s"
+           + (f" - {hint} is stuck in D" if hint else " - a process is stuck in the kernel (state D)")
+           + f". Gave up; its reader (pid {pid}) is left behind and the next call will not start another"
+           " until it returns. Read only /proc/<pid>/stat (`cat /proc/<pid>/stat`).")
+    return 1
 
 
 if __name__ == "__main__":
