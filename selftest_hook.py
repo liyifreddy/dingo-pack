@@ -131,7 +131,13 @@ for cmd, cwd, want, nowant in (
         ("ls | xargs pytest", LOCAL, ["wrap the whole pipeline", "run --heavy --mem <peak> -- bash -c 'ls | xargs pytest'"],
          ["split them off"]),
         ("cat <<'EOF' | bash\npython3 train.py\nEOF", LOCAL, ["wrap the whole pipeline", "-- bash -c"], ["split them off"]),
-        ("pytest -q && echo hi", LOCAL, ["split them off"], ["bash -c"])):
+        ("pytest -q && echo hi", LOCAL, ["split them off"], ["bash -c"]),
+        # 开-087: the refused part is shown as written (2>&1, not 2 '>&' 1)
+        ("pytest -q 2>&1 | tail -5", LOCAL, ["refused this part: pytest -q 2>&1\n", "-- pytest -q 2>&1`"], ["'>&'"]),
+        # 开-087: after a heredoc ends, the next lines are parts of the line again
+        ("cat <<'EOF' >notes.txt\npytest here is text\nEOF\npytest -q", LOCAL,
+         ["refused this part: pytest -q\n", "split them off"], ["bash -c", "here is text"]),
+        ("cat <<EOF >f\nx\nEOF\necho a; pytest -q", LOCAL, ["refused this part: pytest -q\n", "split them off"], ["bash -c"])):
     r = subprocess.run([sys.executable, H], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
                        capture_output=True, text=True, env=dict(env13, DINGO_LANG="en"), cwd=cwd)
     o = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}
