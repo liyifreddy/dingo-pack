@@ -2403,8 +2403,11 @@ def claude_hooks_on():
     ch = claude_home()
     files = [os.path.join(ch, n) for n in ("settings.json", "settings.local.json",
                                           os.path.join("plugins", "installed_plugins.json"))]
-    d = os.getcwd()
-    while True:
+    try:
+        d = os.getcwd()
+    except OSError:                          # the caller's directory was removed: settings in ~ only
+        d = None
+    while d:
         files += [os.path.join(d, ".claude", "settings.json"), os.path.join(d, ".claude", "settings.local.json")]
         up = os.path.dirname(d)
         if up == d:
