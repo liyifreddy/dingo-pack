@@ -800,6 +800,91 @@ def t_doctor(E):
           r.returncode == 0 and all(v in ("ok", "info") for v in lv.values()), f"rc {r.returncode} {lv}")
 
 
+# ------------------------------------------------------------ 0.5.7: doctor says what is still missing; guard in cron
+
+FAKE_CRONTAB = """#!/bin/sh
+f="$FAKE_CRONTAB_FILE"
+if [ "$1" = "-l" ]; then [ -f "$f" ] && cat "$f" && exit 0; echo "no crontab for user" >&2; exit 1; fi
+if [ "$1" = "-" ]; then cat > "$f"; exit 0; fi
+exit 2
+"""
+
+
+def t_setup_missing(E):
+    cron = E.path("fake-crontab")
+    with open(cron, "w") as f:
+        f.write(FAKE_CRONTAB)
+    os.chmod(cron, 0o755)
+    tab = E.path("crontab.txt")
+    os.makedirs(E.path("claude"), exist_ok=True)
+    cwd = E.path("work")
+    os.makedirs(cwd, exist_ok=True)
+    env = {"DINGO_CRONTAB": cron, "FAKE_CRONTAB_FILE": tab, "XDG_CONFIG_HOME": E.path("xdg"),
+           "CLAUDECODE": "1", "DINGO_FAKE_WSL": "1", "DINGO_FAKE_WSLCONFIG": ""}
+
+    def missing(extra=None):
+        r = E.run("doctor", "--json", "--no-git", env=dict(env, **(extra or {})), timeout=30, cwd=cwd)
+        try:
+            return [m["fix"] for m in json.loads(r.stdout)["missing"]]
+        except (ValueError, KeyError):
+            return ["unreadable: " + r.stdout[-200:] + r.stderr[-200:]]
+
+    m = missing()
+    check("setup: no watch, no guard, no hooks -> three missing, each with a command",
+          len(m) == 3 and any("watch --daemon" in x for x in m) and any("guard --install" in x for x in m)
+          and any("/plugin install" in x for x in m), str(m))
+    r = E.run("watch", "guard", "--install", env=env)
+    r2 = E.run("watch", "guard", "--install", env=env)
+    lines = [x for x in open(tab).read().splitlines() if x.strip()] if os.path.exists(tab) else []
+    check("guard --install: one crontab line, printed; a second install adds nothing",
+          r.returncode == 0 and "added" in r.stdout and "already" in r2.stdout and len(lines) == 1
+          and "watch guard --once" in lines[0], f"{r.stdout} | {r2.stdout} | {lines}")
+    with open(tab, "a") as f:
+        f.write("0 3 * * * echo keep-me\n")
+    with open(E.path("claude", "settings.json"), "w") as f:
+        f.write('{"enabledPlugins": {"dingo-pack@dingo-pack": true}}')
+    m = missing()
+    check("setup: guard in cron and plugin on -> only the watch is missing", m == ["dingo-pack watch --daemon"], str(m))
+    os.remove(E.path("claude", "settings.json"))
+    os.makedirs(os.path.join(cwd, ".claude"), exist_ok=True)
+    with open(os.path.join(cwd, ".claude", "settings.json"), "w") as f:
+        f.write('{"hooks": {"Stop": [{"hooks": [{"command": "dingo-pack save --hook"}]}]}}')
+    m = missing()
+    check("setup: hooks set by hand in the project settings count too", m == ["dingo-pack watch --daemon"], str(m))
+    r = E.run("watch", "guard", "--uninstall", env=env)
+    r2 = E.run("watch", "guard", "--uninstall", env=env)
+    left = open(tab).read()
+    check("guard --uninstall: removes only the guard line; again -> nothing to remove",
+          r.returncode == 0 and "removed" in r.stdout and "nothing to remove" in r2.stdout
+          and "keep-me" in left and "watch guard" not in left, f"{r.stdout} | {r2.stdout} | {left}")
+    r = E.run("watch", "guard", "--install", env=dict(env, DINGO_CRONTAB=E.path("no-such-crontab"), PATH="/nonexistent"))
+    check("guard --install without crontab: prints a systemd timer, installs nothing",
+          r.returncode == 0 and "dingo-guard.timer" in r.stdout and "OnUnitActiveSec" in r.stdout
+          and not os.path.exists(E.path("xdg", "systemd")), r.stdout[-300:] + r.stderr[-300:])
+    # the state directory on a Windows drive (WSL); a real /mnt path cannot be made here, so it is faked
+    p = E.run("doctor", "--no-git", env=dict(env, DINGO_FAKE_STATE_ON_MNT="1"), timeout=30, cwd=cwd)
+    check("setup: state directory on /mnt/ in WSL -> missing, says DINGO_HOME",
+          "DINGO_HOME=" in p.stdout and "Still missing:" in p.stdout, p.stdout[-400:])
+    os.remove(os.path.join(cwd, ".claude", "settings.json"))
+    with open(E.path("claude", "settings.json"), "w") as f:
+        f.write('{"enabledPlugins": {"dingo-pack@dingo-pack": true}}')
+    E.run("watch", "guard", "--install", env=env)
+    w = E.popen("watch", "--dry-run", "--interval", "0.5", env=env)
+    try:
+        ok_ = False
+        for _ in range(40):
+            p = E.run("doctor", "--no-git", env=env, timeout=30, cwd=cwd)
+            if "Setup: all in place." in p.stdout:
+                ok_ = True
+                break
+            time.sleep(0.25)
+    finally:
+        w.terminate()
+        w.wait(timeout=10)
+    check("setup: watch running, guard, hooks -> one line \"all in place\"", ok_ and "Still missing" not in p.stdout,
+          p.stdout[-300:])
+
+
 # ------------------------------------------------------------ 0.2: ghosts
 
 def _spawn(env_extra, ignore_hup=False):
@@ -2799,7 +2884,7 @@ def t_guard_exit_note(E):
           len(ex) == 1 and ex[0].get("signal") == "SIGTERM" and "SIGTERM" in (gj.get("exited") or ""),
           (rc, ex, gj))
 
-TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_readonly, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_selflock_gate, t_watch_guard,
+TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_readonly, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_selflock_gate, t_watch_guard,
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]

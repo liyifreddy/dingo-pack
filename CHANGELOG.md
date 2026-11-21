@@ -1,5 +1,13 @@
 # 更新记录 / Changelog
 
+## 0.5.7 · candidate
+
+- **`doctor` ends with what is still missing.** Only what is missing, one line each plus a command to copy: the watch is not running (`dingo-pack watch --daemon`); no guard in cron or a systemd user timer (`dingo-pack watch guard --install`); Claude Code is here but no settings file carries the dingo-pack hooks (the two `/plugin` lines); on WSL the state directory is under `/mnt/` (`DINGO_HOME=~/.local/state/dingo-pack`). Nothing missing prints `Setup: all in place.` `--json` carries the same list as `missing`. The exit code is unchanged.
+- **`dingo-pack watch guard --install` / `--uninstall`.** Adds one once-a-minute line to the user's crontab (`watch guard --once --every 60`, logging to `<state>/guard_cron.log`), never twice, and prints it; `--uninstall` removes only that line. With no crontab command it prints a systemd user timer to set up instead and installs nothing.
+- **Hook refusal text:** a single command split into parts by `find -exec` no longer says "the other parts of the line are fine"; a part refused inside a pipe / xargs / `find -exec` / heredoc / `bash -c` now says to wrap the whole line, `dingo-pack run --io -- bash -c '<line>'` (or `--heavy --mem <peak>`), since wrapping the inner part alone cannot replace the line.
+- README quick start is three steps: install, `dingo-pack doctor` (do what it lists), use (English, Chinese, German).
+- Self-test: `t_setup_missing` (doctor with each kind of gap and with none; guard install / repeated install / uninstall / no crontab) and five hook refusal-text cases.
+
 ## 0.5.6 · 2026-11-20
 
 - **Hook refusals name the part:** a refused Bash call now says, in three lines, which part of the line was refused (as typed), why, and how to change it (wrap that part in `dingo-pack run --heavy` / `--io`, split it off, or work on the local disk); a relative path on a 9p cwd is pointed out. English by default, Chinese with `DINGO_LANG=zh` (or a `zh` `LC_ALL` / `LANG`).

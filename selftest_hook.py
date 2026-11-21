@@ -123,6 +123,30 @@ for lang, keys in (("en", ("refused this part: cp -r big copy", "\nWhy: ", "\nFi
     ok = o.get("permissionDecision") == "deny" and all(k in why for k in keys) and "ls &&" not in why.split("\n")[0]
     bad += not ok
     print(("PASS" if ok else "FAIL"), f"056 refusal text ({lang}) names the part, why and fix")
+# 0.5.7: a single command split by find -exec says nothing about "other parts"; a part refused inside a
+# pipe / xargs / heredoc says to wrap the whole line in bash -c
+n057 = 0
+for cmd, cwd, want, nowant in (
+        (f"find {NET}/big -exec cat {{}} +", LOCAL, ["run --io -- find"], ["split them off", "bash -c"]),
+        ("ls | xargs pytest", LOCAL, ["wrap the whole pipeline", "run --heavy --mem <peak> -- bash -c 'ls | xargs pytest'"],
+         ["split them off"]),
+        ("cat <<'EOF' | bash\npython3 train.py\nEOF", LOCAL, ["wrap the whole pipeline", "-- bash -c"], ["split them off"]),
+        ("pytest -q && echo hi", LOCAL, ["split them off"], ["bash -c"])):
+    r = subprocess.run([sys.executable, H], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+                       capture_output=True, text=True, env=dict(env13, DINGO_LANG="en"), cwd=cwd)
+    o = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}
+    why = o.get("permissionDecisionReason") or ""
+    ok = o.get("permissionDecision") == "deny" and all(k in why for k in want) and not any(k in why for k in nowant)
+    bad += not ok
+    n057 += 1
+    print(("PASS" if ok else "FAIL"), "057 refusal text", repr(cmd)[:60], "" if ok else why)
+r = subprocess.run([sys.executable, H], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls | xargs pytest"}}),
+                   capture_output=True, text=True, env=dict(env13, DINGO_LANG="zh"), cwd=LOCAL)
+why = (json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}).get("permissionDecisionReason") or ""
+ok = "把整条管道包进" in why and "bash -c" in why
+bad += not ok
+n057 += 1
+print(("PASS" if ok else "FAIL"), "057 refusal text (zh) wrap the whole pipeline")
 gone = os.path.join(BASE, "gone")          # 013: the caller's cwd was deleted (os.getcwd() raises) -> still judged
 os.makedirs(gone, exist_ok=True)
 r = subprocess.run(["sh", "-c", f'cd "{gone}" && rmdir "{gone}" && exec "{sys.executable}" "{H}"'],
@@ -138,6 +162,6 @@ o = json.loads(r.stdout)["hookSpecificOutput"]; ok = "permissionDecision" not in
 bad += not ok; print("PASS" if ok else "FAIL", "Agent tool: hint only, never denied")
 r = subprocess.run([sys.executable, H], input="garbage", capture_output=True, text=True, env=env)
 ok = r.returncode == 0 and r.stdout == ""; bad += not ok; print("PASS" if ok else "FAIL", "bad input -> silent, exit 0")
-n_all = 2 * len(cases) + len(cases13) + 3
+n_all = 2 * len(cases) + len(cases13) + 3 + n057
 print(f"{n_all-bad}/{n_all} passed")
 sys.exit(1 if bad else 0)

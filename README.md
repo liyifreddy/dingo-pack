@@ -40,24 +40,28 @@ working): `close-all`, `stow`, and opening terminal tabs (`resume` / `restore` /
 
 ## 🚀 Quick start
 
+Three steps:
+
 ```sh
+# 1. install
 pipx install git+https://github.com/liyifreddy/dingo-pack
 
+# 2. check: doctor ends with what is still missing, one command each - run those
+dingo-pack doctor
+
+# 3. use
 dingo-pack                                    # one screen: memory, slots, sessions
 dingo-pack run --heavy --mem 4G -- pytest     # heavy work waits for a slot and free memory
-dingo-pack doctor                             # what's wrong with this machine right now?
 dingo-pack stuck                              # who is stuck in the kernel, and what piles up behind it
-dingo-pack watch guard --once --every 60      # cron, every minute: restart the watch if it is gone or its scan is stale
 dingo-pack list                               # after a crash: which sessions were lost
 dingo-pack resume --midway                    # reopen the ones that were mid-task
 ```
 
-In Claude Code, install the plugin and the roster saves itself:
-
-```
-/plugin marketplace add liyifreddy/dingo-pack
-/plugin install dingo-pack@dingo-pack
-```
+What step 2 may ask for: start the watch (`dingo-pack watch --daemon`), put its guard in cron
+(`dingo-pack watch guard --install`; prints a systemd timer where there is no crontab), turn the
+hooks on in Claude Code (`/plugin marketplace add liyifreddy/dingo-pack`, then
+`/plugin install dingo-pack@dingo-pack`), or, on WSL, move the state directory off `/mnt/`.
+When nothing is missing it says `Setup: all in place.`
 
 One file, Python ≥ 3.8, standard library only. Linux, macOS and WSL.
 

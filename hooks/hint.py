@@ -621,8 +621,10 @@ def chinese():
     return v.lower().startswith("zh")
 
 
-def refusal(kind, culprit, d, compound):
-    """Three plain lines: which part is refused, why, how to change it (English, or Chinese with DINGO_LANG=zh)."""
+def refusal(kind, culprit, d, compound, whole=None):
+    """Three plain lines: which part is refused, why, how to change it (English, or Chinese with DINGO_LANG=zh).
+    `compound`: the line has other top-level parts. `whole`: the refused part runs inside another command
+    (pipe into xargs / find -exec / heredoc / bash -c), so only wrapping the whole line works."""
     import shlex
     w, cwd, path = culprit
     part = " ".join(shlex.quote(x) for x in w)
@@ -647,7 +649,14 @@ def refusal(kind, culprit, d, compound):
         if rel:
             fix += ("；路径本来就在本地盘的话，先 cd 过去或写绝对路径" if zh else
                     "; if the data is really on a local disk, cd there first or give absolute paths")
-    if compound:
+    if whole is not None:
+        flag = "--heavy --mem <峰值>" if zh and kind == "heavy" else "--heavy --mem <peak>" if kind == "heavy" else "--io"
+        wrap = f"{d} run {flag} -- bash -c {shlex.quote(whole)}"
+        fix += (f"。这一段是在别的命令里面跑的（管道 / xargs / find -exec / heredoc / bash -c），只包它替换不了原行："
+                f"把整条管道包进 `{wrap}`" if zh else
+                f". This part runs inside another command (pipe / xargs / find -exec / heredoc / bash -c), so wrapping"
+                f" it alone cannot replace the line: wrap the whole pipeline: `{wrap}`")
+    elif compound:
         fix += ("。其余各段没问题，可以拆开照常跑" if zh else ". The other parts of the line are fine: split them off and run them as they are")
     if zh:
         return (f"dingo-pack 拦下了这一段：{part}\n为什么：{why}\n怎么改：{fix}。"
@@ -699,7 +708,13 @@ def hint(data):
            "io": f"{d} run --io -- <command>"}[kind]
     msg = f"dingo-pack: you are starting {what}. On this shared machine it takes a slot: {how}."
     if LAST_DENY:
-        msg = refusal(kind, culprit, d, len(segs) > 1)
+        top = [strip_prefix(w[1:] if w and w[0] == "(" else w) for w, _ in segments(cmd, with_ops=True)]
+        if any("<<" in x for w in top for x in w):     # lines after a heredoc are its body, not parts of the line
+            k = next(i for i, w in enumerate(top) if any("<<" in x for x in w))
+            top = top[:k + 1]
+        top = [w for w in top if w and w[0] not in ("cd", "pushd")]
+        inner = culprit is not None and list(culprit[0]) not in [list(w) for w in top]
+        msg = refusal(kind, culprit, d, len(top) > 1, cmd if inner else None)
     try:
         info = status(exe)
         L = info["lanes"]

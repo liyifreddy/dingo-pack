@@ -40,24 +40,28 @@ aber noch): `close-all`, `stow` und das Öffnen von Terminal-Tabs (`resume` / `r
 
 ## 🚀 Schnellstart
 
+Drei Schritte:
+
 ```sh
+# 1. installieren
 pipx install git+https://github.com/liyifreddy/dingo-pack
 
+# 2. prüfen: doctor endet mit dem, was noch fehlt, je ein Befehl - die führst du aus
+dingo-pack doctor
+
+# 3. benutzen
 dingo-pack                                    # one screen: memory, slots, sessions
 dingo-pack run --heavy --mem 4G -- pytest     # heavy work waits for a slot and free memory
-dingo-pack doctor                             # what's wrong with this machine right now?
 dingo-pack stuck                              # who is stuck in the kernel, and what piles up behind it
-dingo-pack watch guard --once --every 60      # cron, every minute: restart the watch if it is gone or its scan is stale
 dingo-pack list                               # after a crash: which sessions were lost
 dingo-pack resume --midway                    # reopen the ones that were mid-task
 ```
 
-In Claude Code installierst du das Plugin, und das Roster sichert sich selbst:
-
-```
-/plugin marketplace add liyifreddy/dingo-pack
-/plugin install dingo-pack@dingo-pack
-```
+Was Schritt 2 verlangen kann: den Watch starten (`dingo-pack watch --daemon`), seinen Guard in cron
+eintragen (`dingo-pack watch guard --install`; ohne crontab gibt es einen systemd-Timer aus), in
+Claude Code die Hooks einschalten (`/plugin marketplace add liyifreddy/dingo-pack`, dann
+`/plugin install dingo-pack@dingo-pack`) oder unter WSL das Statusverzeichnis aus `/mnt/` verlegen.
+Fehlt nichts, steht dort `Setup: all in place.`
 
 Eine Datei, Python ≥ 3.8, nur die Standardbibliothek. Linux, macOS und WSL.
 

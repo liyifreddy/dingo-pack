@@ -29,24 +29,27 @@ dingo-pack resume --midway --via print      # 打印每个的续起命令
 
 ## 🚀 快速上手
 
+三步：
+
 ```sh
+# 1. 装
 pipx install git+https://github.com/liyifreddy/dingo-pack
 
+# 2. 查：doctor 最后一节列出还差什么，每条一句话、一条命令，照着跑
+dingo-pack doctor
+
+# 3. 用
 dingo-pack                                    # 一屏总览：内存、名额、session
 dingo-pack run --heavy --mem 4G -- pytest     # 重活先等名额和空闲内存，再跑
-dingo-pack doctor                             # 这台机器现在哪里不对劲？
 dingo-pack stuck                              # 谁卡在内核里、谁被它拖住
-dingo-pack watch guard --once --every 60      # 挂 cron 每分钟一次：看门狗没了 / 扫描停了就重起
 dingo-pack list                               # 死机之后：哪些 session 丢了
 dingo-pack resume --midway                    # 把做到一半的重新打开
 ```
 
-在 Claude Code 里装上插件，名册会自己保存：
-
-```
-/plugin marketplace add liyifreddy/dingo-pack
-/plugin install dingo-pack@dingo-pack
-```
+第 2 步可能让你补的：起看门狗（`dingo-pack watch --daemon`）；把守护挂进 cron
+（`dingo-pack watch guard --install`，没有 crontab 的机器打印 systemd timer 写法）；在 Claude Code
+里开钩子（`/plugin marketplace add liyifreddy/dingo-pack`，再 `/plugin install dingo-pack@dingo-pack`）；
+WSL 里把状态目录挪出 `/mnt/`。全齐时打一行 `Setup: all in place.`
 
 一个文件，Python ≥ 3.8，只用标准库。Linux、macOS、WSL 都能用。
 

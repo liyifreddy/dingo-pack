@@ -2308,17 +2308,153 @@ def doctor_checks(args):
                 yield ("info", "git locks", f"{cwd}: unreadable wombat-gate doctor output", "")
 
 
+# ---------------------------------------------------------------- setup: what is still missing, guard in cron
+
+GUARD_TAG = "# dingo-pack watch guard"
+
+
+def crontab_bin():
+    return os.environ.get("DINGO_CRONTAB") or shutil.which("crontab")
+
+
+def crontab_lines():
+    """(lines of this user's crontab, or None when there is no crontab command)."""
+    cb = crontab_bin()
+    if not cb:
+        return None
+    try:
+        r = subprocess.run([cb, "-l"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.splitlines() if r.returncode == 0 else []     # "no crontab for user" = empty
+
+
+def is_guard_line(line):
+    t = line.strip()
+    return bool(t) and not t.startswith("#") and "dingo-pack" in t and "watch guard" in t
+
+
+def self_cmd():
+    """How cron should call this very dingo-pack: the interpreter and the script, absolute."""
+    import shlex
+    return f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(sys.argv[0]))}"
+
+
+def guard_cron_line():
+    import shlex
+    log = os.path.join(state_dir(), "guard_cron.log")
+    return f"* * * * * {self_cmd()} watch guard --once --every 60 >> {shlex.quote(log)} 2>&1 {GUARD_TAG}"
+
+
+def systemd_guard_units():
+    unit = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user")
+    return (f"# no crontab on this machine; a systemd user timer does the same job:\n"
+            f"mkdir -p {unit}\n"
+            f"cat > {unit}/dingo-guard.service <<'EOF'\n[Unit]\nDescription=dingo-pack watch guard\n"
+            f"[Service]\nType=oneshot\nExecStart={self_cmd()} watch guard --once --every 60\nEOF\n"
+            f"cat > {unit}/dingo-guard.timer <<'EOF'\n[Unit]\nDescription=dingo-pack watch guard every minute\n"
+            f"[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\n[Install]\nWantedBy=timers.target\nEOF\n"
+            f"systemctl --user daemon-reload && systemctl --user enable --now dingo-guard.timer")
+
+
+def systemd_has_guard():
+    unit = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user")
+    for f in glob.glob(os.path.join(unit, "*.service")):
+        try:
+            if "watch guard" in open(f, encoding="utf-8", errors="replace").read() \
+                    and os.path.exists(f[:-len(".service")] + ".timer"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def guard_install(remove=False):
+    lines = crontab_lines()
+    if lines is None:
+        if remove:
+            print("no crontab on this machine; if you set up the systemd timer, remove it with:\n"
+                  "systemctl --user disable --now dingo-guard.timer")
+        else:
+            print(systemd_guard_units())
+        return EXIT_OK
+    have = [x for x in lines if is_guard_line(x)]
+    if remove:
+        if not have:
+            print("no dingo-pack guard in your crontab; nothing to remove")
+            return EXIT_OK
+        new = [x for x in lines if not is_guard_line(x)]
+    else:
+        if have:
+            print("already in your crontab, not added again:\n" + "\n".join(have))
+            return EXIT_OK
+        new = lines + [guard_cron_line()]
+    r = subprocess.run([crontab_bin(), "-"], input="".join(x + "\n" for x in new), capture_output=True, text=True)
+    if r.returncode != 0:
+        eprint(f"dingo-pack watch guard: crontab refused the change: {r.stderr.strip()}")
+        return 1
+    print(("removed from your crontab:\n" + "\n".join(have)) if remove else
+          ("added to your crontab:\n" + new[-1]))
+    return EXIT_OK
+
+
+def claude_hooks_on():
+    """Does any Claude Code settings file this session would read carry the dingo-pack hooks (plugin or by hand)?"""
+    ch = claude_home()
+    files = [os.path.join(ch, n) for n in ("settings.json", "settings.local.json",
+                                          os.path.join("plugins", "installed_plugins.json"))]
+    d = os.getcwd()
+    while True:
+        files += [os.path.join(d, ".claude", "settings.json"), os.path.join(d, ".claude", "settings.local.json")]
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    for f in files:
+        try:
+            if "dingo-pack" in open(f, encoding="utf-8", errors="replace").read():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def doctor_missing():
+    """(what is missing, the command that fixes it) - only what is missing."""
+    out = []
+    if not watch_running()[0]:
+        out.append(("the watch is not running: nothing pauses a job before memory runs out",
+                    "dingo-pack watch --daemon"))
+    lines = crontab_lines()
+    if not (lines and any(is_guard_line(x) for x in lines)) and not systemd_has_guard():
+        out.append(("no guard in cron / systemd: a watch that dies stays dead",
+                    "dingo-pack watch guard --install"))
+    if (os.environ.get("CLAUDECODE") or os.path.isdir(claude_home())) and not claude_hooks_on():
+        out.append(("Claude Code is here but the dingo-pack hooks are not on (no roster saves, no hints)",
+                    "in Claude Code: /plugin marketplace add liyifreddy/dingo-pack, then /plugin install dingo-pack@dingo-pack"))
+    sd = state_dir()
+    on_mnt = os.environ.get("DINGO_FAKE_STATE_ON_MNT") == "1" or os.path.realpath(sd).startswith("/mnt/")
+    if is_wsl() and on_mnt:
+        out.append((f"the state directory {sd} is on a Windows drive (/mnt/): locks and slots there are slow and unreliable",
+                    "export DINGO_HOME=~/.local/state/dingo-pack   # put it in ~/.bashrc"))
+    return out
+
+
 ICON = {"ok": "✅", "warn": "⚠️ ", "bad": "⛔", "info": "ℹ️ "}
 
 
 def cmd_doctor(args):
     rows = list(doctor_checks(args))
+    miss = doctor_missing()
     if args.json:
-        print(json.dumps({"checks": [{"level": l, "name": n, "message": m, "hint": h} for l, n, m, h in rows]},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({"checks": [{"level": l, "name": n, "message": m, "hint": h} for l, n, m, h in rows],
+                          "missing": [{"what": w, "fix": f} for w, f in miss]}, ensure_ascii=False, indent=1))
     else:
         for l, n, m, h in rows:
             print(f"{ICON[l]} {n:<10} {m}" + (f"\n             → {h}" if h else ""))
+        print("\nStill missing:" if miss else "\nSetup: all in place.")
+        for w, f in miss:
+            print(f"  - {w}\n      {f}")
     bad = any(l == "bad" for l, *_ in rows)
     sys.stdout.flush()
     os._exit(1 if bad else 0)          # a probe thread may still be stuck on a dead mount
@@ -5637,6 +5773,8 @@ def cmd_watch(args):
         os.kill(int(pid), signal.SIGTERM)
         print(f"stopped watch (pid {pid}); paused jobs stay paused - see dingo-pack watch status")
         return EXIT_OK
+    if action == "guard" and (getattr(args, "install", False) or getattr(args, "uninstall", False)):
+        return guard_install(remove=args.uninstall)
     if action == "guard":
         # A guard cannot report its own death: if it is killed (or segfaults - a WSL machine did that
         # repeatedly) nothing restarts it and nobody notices. This loop is the
@@ -5945,6 +6083,8 @@ def main(argv=None):
     q.add_argument("--interval", type=float, help="seconds between scans (default 2)")
     q.add_argument("--json", action="store_true")
     q.add_argument("--every", type=float, help="guard: seconds between checks (default 60)")
+    q.add_argument("--install", action="store_true", help="guard: add a once-a-minute guard to your crontab (not twice)")
+    q.add_argument("--uninstall", action="store_true", help="guard: remove that crontab line")
     q.add_argument("--session")
 
     q = sp.add_parser("session", help="start an agent as a named session with a memory cap: session --name X --max 8G -- claude")
