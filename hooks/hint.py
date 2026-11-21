@@ -336,10 +336,10 @@ def piped_to_shell(rest):
     return False
 
 
-def strip_heredocs(cmd):
+def strip_heredocs(cmd, keep_shell=True):
     """Drop here-document bodies: they are a file's text or a script for another program, not
     commands of this shell. A body fed to a shell (`bash <<EOF`, `sudo sh <<'EOF'`, `cat <<EOF | bash`)
-    is kept."""
+    is kept, unless keep_shell is False."""
     if "<<" not in cmd:
         return cmd
     out, pending = [], []                     # pending: (terminator, strip tabs, keep body)
@@ -355,7 +355,7 @@ def strip_heredocs(cmd):
         scan = ARITH.sub(lambda a: " " * len(a.group()), line)
         for m in HEREDOC.finditer(scan):
             owner = strip_prefix(re.split(r"[;&|()]", line[:m.start()])[-1].split())
-            keep = reads_stdin_script(owner) or piped_to_shell(line[m.end():])
+            keep = keep_shell and (reads_stdin_script(owner) or piped_to_shell(line[m.end():]))
             pending.append((m.group(3), bool(m.group(1)), keep))
     return "\n".join(out)
 
@@ -411,13 +411,13 @@ def plain_ansi_c(text):
     return ANSI_C.sub(lambda m: shlex.quote(re.sub(r"\\(['\\])", r"\1", m.group(1))), text)
 
 
-def segments(cmd, with_ops=False):
+def segments(cmd, with_ops=False, keep_shell=True):
     """Split a shell command into simple commands (lists of words), honouring quotes. with_ops: pairs
     (words, operator that ends them). A substitution `$(...)` / `<(...)` / `>(...)` is a command of
     its own; the words after it still belong to the command it sits in."""
     import shlex
     try:
-        text = re.sub(r"`([^`]*)`", r"$(\1)", strip_heredocs(plain_ansi_c(cmd)))     # `...` is the old spelling of $(...)
+        text = re.sub(r"`([^`]*)`", r"$(\1)", strip_heredocs(plain_ansi_c(cmd), keep_shell))     # `...` is the old spelling of $(...)
         text = lift_quoted_substitutions(text)
         lx = shlex.shlex(text.replace("\n", " ; "), posix=True, punctuation_chars=True)
         lx.whitespace_split = True
@@ -621,13 +621,37 @@ def chinese():
     return v.lower().startswith("zh")
 
 
+REDIR = re.compile(r"[<>&|]+")
+
+
+def show(w):
+    """The words of a part as the user wrote them: redirections glued back (`2>&1`, `>f`), not quoted."""
+    import shlex
+    out, glue = [], False
+    for i, x in enumerate(w):
+        if REDIR.fullmatch(x) and x not in ("|", "||", "&&", "&"):
+            if out and out[-1].isdigit() and i > 0 and w[i - 1] == out[-1]:
+                out[-1] += x                     # 2 >& 1 -> 2>&1
+            else:
+                out.append(x)
+            glue = True
+            continue
+        q = shlex.quote(x)
+        if glue and out:
+            out[-1] += q
+        else:
+            out.append(q)
+        glue = False
+    return " ".join(out)
+
+
 def refusal(kind, culprit, d, compound, whole=None):
     """Three plain lines: which part is refused, why, how to change it (English, or Chinese with DINGO_LANG=zh).
     `compound`: the line has other top-level parts. `whole`: the refused part runs inside another command
     (pipe into xargs / find -exec / heredoc / bash -c), so only wrapping the whole line works."""
     import shlex
     w, cwd, path = culprit
-    part = " ".join(shlex.quote(x) for x in w)
+    part = show(w)
     rel = path is not None and not os.path.expanduser(path).startswith("/")
     zh = chinese()
     if kind == "heavy":
@@ -708,10 +732,10 @@ def hint(data):
            "io": f"{d} run --io -- <command>"}[kind]
     msg = f"dingo-pack: you are starting {what}. On this shared machine it takes a slot: {how}."
     if LAST_DENY:
-        top = [strip_prefix(w[1:] if w and w[0] == "(" else w) for w, _ in segments(cmd, with_ops=True)]
-        if any("<<" in x for w in top for x in w):     # lines after a heredoc are its body, not parts of the line
-            k = next(i for i, w in enumerate(top) if any("<<" in x for x in w))
-            top = top[:k + 1]
+        # parts of the line itself: every here-document body dropped (a body fed to a shell runs inside
+        # that shell), lines after the terminator are parts again
+        top = [strip_prefix(w[1:] if w and w[0] == "(" else w)
+               for w, _ in segments(cmd, with_ops=True, keep_shell=False)]
         top = [w for w in top if w and w[0] not in ("cd", "pushd")]
         inner = culprit is not None and list(culprit[0]) not in [list(w) for w in top]
         msg = refusal(kind, culprit, d, len(top) > 1, cmd if inner else None)

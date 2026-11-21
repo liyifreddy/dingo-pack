@@ -5,8 +5,10 @@
 - **`doctor` ends with what is still missing.** Only what is missing, one line each plus a command to copy: the watch is not running (`dingo-pack watch --daemon`); no guard in cron or a systemd user timer (`dingo-pack watch guard --install`); Claude Code is here but no settings file carries the dingo-pack hooks (the two `/plugin` lines); on WSL the state directory is under `/mnt/` (`DINGO_HOME=~/.local/state/dingo-pack`). Nothing missing prints `Setup: all in place.` `--json` carries the same list as `missing`. The exit code is unchanged.
 - **`dingo-pack watch guard --install` / `--uninstall`.** Adds one once-a-minute line to the user's crontab (`watch guard --once --every 60`, logging to `<state>/guard_cron.log`), never twice, and prints it; `--uninstall` removes only that line. With no crontab command it prints a systemd user timer to set up instead and installs nothing.
 - **Hook refusal text:** a single command split into parts by `find -exec` no longer says "the other parts of the line are fine"; a part refused inside a pipe / xargs / `find -exec` / heredoc / `bash -c` now says to wrap the whole line, `dingo-pack run --io -- bash -c '<line>'` (or `--heavy --mem <peak>`), since wrapping the inner part alone cannot replace the line.
+- **Hook refusal text shows the part as written:** redirections stay glued (`2>&1`, `>f`), not `2 '>&' 1`.
+- **Hook: lines after a here-document are parts of the line again.** `cat <<EOF >f … EOF` followed by `pytest` on the next line names `pytest` as the part and says the other parts can be split off, instead of telling to wrap the whole line.
 - README quick start is three steps: install, `dingo-pack doctor` (do what it lists), use (English, Chinese, German).
-- Self-test: `t_setup_missing` (doctor with each kind of gap and with none; guard install / repeated install / uninstall / no crontab) and five hook refusal-text cases.
+- Self-test: `t_setup_missing` (doctor with each kind of gap and with none; guard install / repeated install / uninstall / no crontab) and eight hook refusal-text cases.
 
 ## 0.5.6 · 2026-11-20
 
