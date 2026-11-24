@@ -5201,7 +5201,9 @@ class Watcher:
             if k not in self.starter_cmd:          # one bounded cmdline read per starter, never for a D one
                 spid = re.search(r"\((\d+)\)$", k.split(" <- ")[0])
                 raw = proc_read(int(spid.group(1)), "cmdline", binary=True) if spid else None
-                self.starter_cmd[k] = " ".join(x.decode("utf-8", "replace") for x in (raw or b"").split(b"\0") if x)[:90]
+                argv = [x.decode("utf-8", "replace") for x in (raw or b"").split(b"\0") if x]
+                # paths by their last part, so the telling flag survives the cut (node …/bootstrap-fork --type=ptyHost)
+                self.starter_cmd[k] = " ".join(os.path.basename(a) if a.startswith("/") else a for a in argv)[:90]
         scmd = {k: self.starter_cmd.get(k, "") for k in starters}
         # only a long D is a stuck kernel worth an alert; a network-disk wait needs much longer
         alarm = {pid: b for pid, b in stuck.items()

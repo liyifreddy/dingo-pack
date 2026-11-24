@@ -154,8 +154,7 @@ check("watch: the pile-up event counts who started them, shells skipped "
               "cron(49763) <- cron(170)": 1}, (st_, [e.get("msg", "")[:200] for e in ks]))
 msg = grp[0].get("msg", "") if grp else ""
 check("watch: ... and the message shows the starter's command line",
-      "Started by: MainThread(430) <- MainThread(356) [/home/x/.vscode-server/bin/abc/node out/bootstrap-fork "
-      "--type=ptyHost] 6" in msg, msg[:500])
+      "Started by: MainThread(430) <- MainThread(356) [node out/bootstrap-fork --type=ptyHost] 6" in msg, msg[:500])
 try:
     with open(os.path.join(BASE, "state", "watch", "status.json")) as f:
         sj = json.load(f)
