@@ -2221,6 +2221,15 @@ def t_watch_guard(E):
               r2.returncode == 0 and newpid and newpid != wpid and g2.get("ok") is True
               and "stopped the stale watch" in (g2.get("detail") or ""),
               (r2.returncode, r2.stderr[-300:], wpid, newpid, g2))
+        evs = []
+        try:
+            with open(E.path("state", "watch", "events.jsonl")) as f:
+                evs = [json.loads(x) for x in f if x.strip()]
+        except (OSError, ValueError):
+            pass
+        check("guard: a stuck watch is also an alert in the watch's event stream (watch-stuck, with its pid)",
+              any(e.get("kind") == "watch-stuck" and e.get("pid") == wpid for e in evs),
+              [e.get("kind") for e in evs][-5:])
     finally:
         try:
             os.kill(wpid, signal.SIGKILL)

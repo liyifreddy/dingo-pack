@@ -1215,10 +1215,13 @@ def status_info(args=None):
 
 def cmd_who(args):
     info = status_info(args)
+    info["mounts"] = probe_mounts(float(os.environ.get("DINGO_PROBE_TIMEOUT_S", "2")))
     if getattr(args, "json", False):
         print(json.dumps(info, ensure_ascii=False, default=str))
         return EXIT_OK
     cfg = config()
+    for line in mount_alert_lines(info.get("mounts") or []):
+        print(line)
     total, avail = info["total"], info["avail"]
     table = proc_table()
     held = holders()
@@ -2159,6 +2162,9 @@ def dmesg_lines():
 
 
 def probe_mount(path):
+    gone = os.environ.get("DINGO_FAKE_ENODEV", "")
+    if gone and path in gone.split(os.pathsep):   # (self-test only) a drive that dropped out
+        raise OSError(errno.ENODEV, os.strerror(errno.ENODEV), path)
     if os.path.isdir(path):
         os.listdir(path)
     else:                         # (self-test only) a FIFO stands in for a hung mount
@@ -2181,6 +2187,70 @@ def mounts():
     return out
 
 
+def mount_options(mp):
+    """(source, options) of the /proc/mounts line for this mount point, or ("", "")."""
+    path = os.environ.get("DINGO_FAKE_MOUNTS", "/proc/mounts")
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 4 and p[1].replace("\\040", " ") == mp:
+                    return p[0], p[3]
+    except OSError:
+        pass
+    return "", ""
+
+
+DRVFS_KEEP = ("uid", "gid", "noatime", "dirsync", "metadata", "umask", "fmask", "dmask", "case")
+
+
+def remount_cmd(mp):
+    """The command that brought a dropped Windows drive back under WSL: lazy unmount, then mount drvfs
+    again with the options it had (11-22: G: dropped out, Windows had it, WSL said "No such device"
+    until this). Run from inside WSL; wsl.exe -u root needs no sudo password. None if not a drive."""
+    src, opts = mount_options(mp)
+    m = re.search(r"path=([A-Za-z]):", opts) or re.match(r"([A-Za-z]):", src)
+    if not m:
+        return None
+    keep = [o for o in opts.replace(";", ",").split(",") if o.split("=")[0] in DRVFS_KEEP]
+    distro = os.environ.get("WSL_DISTRO_NAME") or "<distro>"
+    inner = f'umount -l {mp}; mount -t drvfs "{m.group(1).upper()}:\\\\" {mp}' + (f" -o {','.join(keep)}" if keep else "")
+    return f"wsl.exe -d {distro} -u root -- sh -c '{inner}'"
+
+
+def probe_mounts(timeout=None):
+    """[(mount point, fstype, state, detail)] for each network / 9p mount. state: ok | gone (the
+    mount line is there but the drive is not: "No such device" - a Windows drive that dropped out
+    under WSL) | hung (no answer in time) | error. Bounded: a hung mount costs one thread, once."""
+    t = float(os.environ.get("DINGO_PROBE_TIMEOUT_S", "3")) if timeout is None else timeout
+    out = []
+    for mp, fstype in mounts():
+        st, val = run_timed(lambda mp=mp: probe_mount(mp), t, key=("mount", mp))
+        if st == "ok":
+            out.append((mp, fstype, "ok", ""))
+        elif st in ("timeout", "busy"):
+            out.append((mp, fstype, "hung", f"does not answer within {t:g} s"))
+        elif isinstance(val, OSError) and val.errno in (errno.ENODEV, errno.ENOTCONN, errno.ESTALE, errno.EIO):
+            out.append((mp, fstype, "gone", os.strerror(val.errno)))
+        else:
+            out.append((mp, fstype, "error", str(val)))
+    return out
+
+
+def mount_alert_lines(rows):
+    """First lines of who: a mount that is gone or hung, and the command that brings it back."""
+    lines = []
+    for mp, fstype, state, detail in rows:
+        if state == "ok":
+            continue
+        cmd = remount_cmd(mp)
+        what = ("the drive dropped out under WSL (Windows may still have it)" if state == "gone"
+                else "reads of it block")
+        lines.append(f"MOUNT {mp} ({fstype}): {detail} - {what}. "
+                     + (f"Remount: {cmd}" if cmd else "Restart WSL (wsl --shutdown) to get it back."))
+    return lines
+
+
 def find_wslconfig():
     fake = os.environ.get("DINGO_FAKE_WSLCONFIG")
     if fake is not None:
@@ -2199,8 +2269,20 @@ def is_wsl():
 
 
 def doctor_checks(args):
-    """Yields (level, name, message, hint). level: ok | warn | bad | info."""
+    """Yields (level, name, message, hint). level: ok | warn | bad | info.
+    Mounts first: a dropped drive is what people need to see on the first line."""
     cfg = config()
+    rows = probe_mounts()
+    if not rows:
+        yield ("ok", "mounts", "no network / 9p mounts", "")
+    for mp, fstype, state, detail in rows:
+        if state == "ok":
+            yield ("ok", "mounts", f"{mp} ({fstype}) answers", "")
+            continue
+        cmd = remount_cmd(mp)
+        yield ("bad", "mounts", f"{mp} ({fstype}): {detail}"
+               + (" - the drive dropped out under WSL" if state == "gone" else ""),
+               (f"remount it: {cmd}" if cmd else "restart WSL (wsl --shutdown) to get it back"))
     total, avail = meminfo()
     reserve = reserve_bytes(cfg)
     if avail is None:
@@ -2242,19 +2324,6 @@ def doctor_checks(args):
                    "see the WSL notes in REFERENCE.md")
         else:
             yield ("ok", "kernel log", "no OOM kills in the last 24 h", "")
-    # network / 9p mounts answer?
-    ms = mounts()
-    if not ms:
-        yield ("ok", "mounts", "no network / 9p mounts", "")
-    for mp, fstype in ms:
-        st, val = run_timed(lambda mp=mp: probe_mount(mp), float(os.environ.get("DINGO_PROBE_TIMEOUT_S", "3")))
-        if st == "ok":
-            yield ("ok", "mounts", f"{mp} ({fstype}) answers", "")
-        elif st == "timeout":
-            yield ("bad", "mounts", f"{mp} ({fstype}) does not answer within 3 s",
-                   "probably dropped; remount it (WSL: `wsl.exe -u root mount -t drvfs ...`)")
-        else:
-            yield ("bad", "mounts", f"{mp} ({fstype}): {val}", "remount it")
     # WSL settings
     if is_wsl():
         st, files = run_timed(find_wslconfig, 3)
@@ -4938,6 +5007,7 @@ class Watcher:
         self.stopped = {}         # pid -> record
         self.last_action = 0.0
         self.alerted = {}         # key -> t
+        self.starter_cmd = {}     # "comm(pid) <- comm(pid)" -> its command line (read once)
         self.events = []
         self.level = "ok"
         self.resumes = {}         # "pid:start" -> automatic resumes so far; survives pause cycles and restarts
@@ -5083,6 +5153,7 @@ class Watcher:
         # new ones; the others are kept as "pending" and walked in the next scans.
         heavy = len(dlist) > wc["stuck_heavy"]
         walked = pending = 0
+        comms = {}
         for pid, p, ppid, rss in dlist:
             prev = self.blocked.get(pid) or {}
             if prev and prev.get("start") != p["start"]:
@@ -5105,7 +5176,13 @@ class Watcher:
                           "pending": wait, "since": prev.get("since") or t, "start": p["start"],
                           "syscall": prev.get("syscall", ""), "wchan": prev.get("wchan", ""),
                           "fds": prev.get("fds", []), "kill_pending": prev.get("kill_pending"),
-                          "detailed": prev.get("detailed", False)}
+                          "detailed": prev.get("detailed", False), "chain": prev.get("chain")}
+            if stuck[pid]["chain"] is None:
+                ch = parent_chain(pid, table, comms=comms)
+                stuck[pid]["chain"] = " <- ".join(ch)
+                stuck[pid]["starter"] = chain_starter(ch)
+            else:
+                stuck[pid]["starter"] = prev.get("starter") or "?"
         for pid, b in stuck.items():
             if not heavy and not b["detailed"]:   # the expensive details, once: when first seen, or
                 b["detailed"] = True               # after a pile-up that skipped them (else a 9p wait counts as local)
@@ -5116,9 +5193,16 @@ class Watcher:
             b["kill_pending"] = None if heavy else kill_pending(pid)
             b["net"] = stuck_is_net(b["wchan"], wc["stuck_net_wchan"])
         self.blocked = stuck
-        groups = {}
+        groups, starters = {}, {}
         for b in stuck.values():
             groups[b["comm"]] = groups.get(b["comm"], 0) + 1
+            starters[b["starter"]] = starters.get(b["starter"], 0) + 1
+        for k in sorted(starters, key=lambda k: -starters[k])[:4]:
+            if k not in self.starter_cmd:          # one bounded cmdline read per starter, never for a D one
+                spid = re.search(r"\((\d+)\)$", k.split(" <- ")[0])
+                raw = proc_read(int(spid.group(1)), "cmdline", binary=True) if spid else None
+                self.starter_cmd[k] = " ".join(x.decode("utf-8", "replace") for x in (raw or b"").split(b"\0") if x)[:90]
+        scmd = {k: self.starter_cmd.get(k, "") for k in starters}
         # only a long D is a stuck kernel worth an alert; a network-disk wait needs much longer
         alarm = {pid: b for pid, b in stuck.items()
                  if b["secs"] >= (wc["stuck_net_secs"] if b["net"] else wc["stuck_secs"])}
@@ -5127,17 +5211,20 @@ class Watcher:
             # behind one process, and one event each would flood the log instead of the operator.
             for b in sorted(alarm.values(), key=lambda b: -b["secs"])[:3]:
                 self.alert(("stuck", b["pid"]), "kernel-stuck", pid=b["pid"], session=b["session"], rss=b["rss"],
+                           chain=b["chain"],
                            msg=(f"pid {b['pid']} ({b['comm']}) is stuck in the kernel (state D {b['secs']} s, "
                                 f"syscall {b['syscall'] or '?'}, wchan {b['wchan'] or '?'}"
                                 + (", SIGKILL pending but not delivered" if b["kill_pending"] else "") +
                                 f"). It cannot be killed until the kernel releases it, and reads of its "
                                 f"/proc block: do not run ps / dingo-pack who against it. "
-                                f"Processes in D now: " + ", ".join(f"{k} {v}" for k, v in groups.items())))
+                                f"Processes in D now: " + ", ".join(f"{k} {v}" for k, v in groups.items())
+                                + f". Its parents: {b['chain'] or '?'}"))
             if len(alarm) > 3:
-                self.alert(("stuck-groups",), "kernel-stuck", n=len(alarm), groups=groups,
+                self.alert(("stuck-groups",), "kernel-stuck", n=len(alarm), groups=groups, starters=starters,
                            msg=(f"{len(alarm)} processes are in state D for {wc['stuck_secs']:g} s or more ("
                                 + ", ".join(f"{k} {v}" for k, v in groups.items())
                                 + "): they are readers stuck behind whichever process holds the kernel. "
+                                + f"Started by: {starter_text(starters, scmd)}. "
                                   "See `dingo-pack stuck`; reads of their /proc block, so ps / who hung behind them."
                                 + (f" Over {wc['stuck_heavy']} in D: this watch reads only their stat now "
                                    f"(no syscall / wchan)." if heavy else "")))
@@ -5276,10 +5363,13 @@ class Watcher:
                   "stopped": [], "auto_resumes": dict(self.resumes), "stalled": list(getattr(self, "stalled", [])), "events": self.events[-10:], "nprocs": len(procs),
                   "selflock": list(getattr(self, "selflock", [])),
                   "blocked": [{"pid": b["pid"], "comm": b["comm"], "session": b["session"], "secs": b["secs"],
+                               "chain": b.get("chain"),
                                "syscall": b["syscall"], "wchan": b["wchan"], "fds": b["fds"],
                                "kill_pending": b["kill_pending"], "rss": b["rss"], "net": b["net"]}
                               for b in sorted(stuck.values(), key=lambda b: (b["net"], -b["secs"]))[:10]],
                   "blocked_groups": groups if stuck else {}, "blocked_total": len(stuck),
+                  "blocked_starters": ({k: {"n": v, "cmd": scmd.get(k, "")} for k, v in
+                                        sorted(starters.items(), key=lambda kv: -kv[1])[:6]} if stuck else {}),
                   "blocked_net": sum(1 for b in stuck.values() if b["net"]),
                   "blocked_alarm": len(alarm), "stuck_secs": wc["stuck_secs"],
                   "stuck_heavy": heavy, "stuck_pending": pending,
@@ -5386,6 +5476,51 @@ class Watcher:
                    msg=f"{'killed' if not self.dry else 'would kill'} pid {pr['pid']} ({len(pids)} proc, {fmt_size(mem)}), the biggest job: "
                        f"available {fmt_size(avail)} < kill {fmt_size(self.wc['kill'])}. To run it again, in {cwd or 'its directory'}: "
                        f"dingo-pack run --heavy --mem {fmt_size(est)} -- {cmd[:120]}")
+
+
+# Who started the processes piling up in D: shells in between are skipped, the first real program
+# above them is "the starter" (11-24: 110 `ps -ax` in D, every one started by VS Code's terminal
+# host through `sh -c`; nobody could tell that from "ps 110").
+CHAIN_SKIP = ("sh", "bash", "dash", "zsh", "fish", "timeout", "env", "xargs", "nice", "ionice", "sudo", "setsid")
+
+
+def parent_chain(pid, table, depth=4, comms=None):
+    """["comm(pid)", ...] of the parents of pid, nearest first, from `stat` only (safe for D)."""
+    out, seen = [], set()
+    p = (table.get(pid) or (0, 0))[0]
+    while p and p > 1 and len(out) < depth and p not in seen:
+        seen.add(p)
+        c = comms.get(p) if comms is not None else None
+        if c is None:
+            st = proc_stat(p)
+            c = st["comm"] if st else "?"
+            if comms is not None:
+                comms[p] = c
+        out.append(f"{c}({p})")
+        p = (table.get(p) or (0, 0))[0]
+    return out
+
+
+def chain_starter(chain):
+    """The first parent that is not a shell / wrapper, with its own parent for context."""
+    for i, x in enumerate(chain):
+        if x.rsplit("(", 1)[0] not in CHAIN_SKIP:
+            return " <- ".join(chain[i:i + 2])
+    return " <- ".join(chain[:2]) or "?"
+
+
+def starter_text(starters, cmds, n=4):
+    """'MainThread(430) [node .../bootstrap-fork --type=ptyHost] 30, Relay(345)(344) 16'"""
+    top = sorted(starters.items(), key=lambda kv: -kv[1])[:n]
+    return ", ".join(f"{k}" + (f" [{cmds[k]}]" if cmds.get(k) else "") + f" {v}" for k, v in top)
+
+
+def before_boot(t, within=900.0):
+    """True if a timestamp is from before this boot (a status file left by the previous one) and the
+    machine started less than `within` s ago. Later, a watch / guard that has still not run in this
+    boot is a real problem again and keeps its STALE / not-running wording."""
+    bt = boot_time()
+    return bool(t and bt and float(t) < bt and now() - bt < within)
 
 
 def watch_running():
@@ -5585,6 +5720,10 @@ def watch_summary_lines():
             groups = st.get("blocked_groups") or {}
             lines.append(f"  ... and {more} more in D ("
                          + ", ".join(f"{k} {v}" for k, v in groups.items()) + "): dingo-pack stuck")
+        bs = st.get("blocked_starters") or {}
+        if bs and st.get("blocked_total"):
+            lines.append("  started by: " + starter_text({k: v.get("n", 0) for k, v in bs.items()},
+                                                         {k: v.get("cmd", "") for k, v in bs.items()}))
     else:
         rs = crash_loop_mark()
         if rs:
@@ -5592,13 +5731,23 @@ def watch_summary_lines():
                          f"{float(rs.get('crash_window') or 0):g} s (crash loop, last: {exit_text(rs.get('last_rc'))}) "
                          f"and was not started again. See {os.path.join(state_dir(), 'watch', 'fault.log')}; "
                          f"then: dingo-pack watch --daemon")
+        elif before_boot(st.get("t")):
+            # 11-23: the laptop slept 00:48-08:06 with WSL in it; the last scan was "439 min ago" and
+            # was read as a watch stuck for seven hours. It was a machine that was off.
+            lines.append(f"watch: not running - start it: dingo-pack watch --daemon (the cron guard does within a "
+                         f"minute). Its last scan ({hhmm(st.get('t'))}) was before this machine started at "
+                         f"{hhmm(boot_time())}: it was off, not stuck")
         else:
             lines.append("watch: not running - start it: dingo-pack watch --daemon")
     guard = read_json(os.path.join(watch_dir(), "guard.json"), {}) or {}
     if guard:
         g_age = now() - (guard.get("t") or 0)
         every = float(guard.get("every") or 60)
-        if guard.get("ok") is False:
+        if before_boot(guard.get("t")):
+            lines.append(f"guard: last check {hhmm(guard.get('t'))} was before this machine started "
+                         f"({hhmm(boot_time())}); with the cron guard it checks again within a minute "
+                         f"(none yet: is it installed? dingo-pack watch guard --install)")
+        elif guard.get("ok") is False:
             lines.append(f"guard: could not restore the watch - {guard.get('detail')}")
         elif g_age > max(3 * every, 300):
             lines.append(guard_stale_text(g_age, every, pid, st)
@@ -5887,6 +6036,12 @@ def cmd_watch(args):
                 eprint(("dingo-pack watch guard: watch is not running; starting it" if not pid else
                         f"dingo-pack watch guard: watch (pid {pid}) has not scanned for {age / 60:.1f} min; "
                         f"stopping it and starting a new one"))
+                if pid:
+                    # an alert in the watch's own stream, not only a line in the guard's log
+                    watch_note("watch-stuck", pid=pid, secs=round(age),
+                               msg=(f"watch pid {pid} has not scanned for {age / 60:.1f} min (every "
+                                    f"{float(st.get('interval') or 2):g} s); the guard is restarting it. "
+                                    f"Processes in D: dingo-pack stuck"))
                 g["ok"], g["detail"] = guard_restart(pid, st.get("t") or 0)
                 eprint(f"dingo-pack watch guard: {g['detail']}")
                 if g["ok"]:
