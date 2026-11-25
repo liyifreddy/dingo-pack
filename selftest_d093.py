@@ -138,8 +138,8 @@ h1 = os.path.join(BASE, "h1")
 e1 = env(h1, ON, **menv)
 r = run(e1, "watch", "--once")
 cs = calls()
-check("on: one call, as root through wsl.exe with no password, the remount line built from the mount's options",
-      cs == [["-d", "Ubuntu-24.04", "-u", "root", "--", "sh", "-c", INNER_G]], (cs, r.stderr[-400:]))
+check("on: one call, as root through wsl.exe -e (no second shell) with no password, the remount line built from the mount's options",
+      cs == [["-d", "Ubuntu-24.04", "-u", "root", "-e", "sh", "-c", INNER_G]], (cs, r.stderr[-400:]))
 check("the hung mount (no answer) is not remounted, the healthy one neither",
       not any(H in " ".join(c) or C + ";" in " ".join(c) for c in cs), cs)
 rec = rjson(os.path.join(h1, "state", "remount.json")).get(G, {})
@@ -275,7 +275,7 @@ r = run(e5, "watch", "--scans", "2", "--interval", "2")
 pt.join()
 cs = calls()
 inner = cs[0][-1] if cs else ""
-check("24 in D behind one: one root call", len(cs) == 1 and cs[0][:6] == ["-d", "Ubuntu-24.04", "-u", "root", "--", "sh"],
+check("24 in D behind one: one root call", len(cs) == 1 and cs[0][:6] == ["-d", "Ubuntu-24.04", "-u", "root", "-e", "sh"],
       (cs, r.stderr[-400:]))
 check("... the root is the longest in D (49765), not the oldest process (curl 11783, in D later); stacks and wchan "
       "of the root, of the other non-ps one (curl) and of one queued (the newest ps, 50023), the stacks of all tasks in "
@@ -325,7 +325,7 @@ run(e6, "watch", "--once")
 r = run(e6, "who")
 check("no root: one try, who says 'evidence not taken (...); by hand: wsl.exe ... -u root ...'",
       len(calls()) == 1 and "evidence not taken (mount: permission denied); by hand: " in r.stdout
-      and "-u root -- sh -c" in r.stdout, (len(calls()), r.stdout[-600:]))
+      and "-u root -e sh -c" in r.stdout, (len(calls()), r.stdout[-600:]))
 
 # below evidence_min, or evidence off (the code default): nothing
 h7 = os.path.join(BASE, "h7")

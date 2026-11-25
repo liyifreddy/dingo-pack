@@ -280,11 +280,13 @@ Kernel-stuck (processes in state D): a process is reported only after it has sta
 Evidence of a pile-up (`"watch": {"evidence": true}`, off by default because it runs a root
 command): once `evidence_min` (20) or more processes are in D besides the one longest in D, the watch
 reads as root, read-only, the kernel stack and wchan of that one, of up to three other D processes
-that are not `/proc` readers (`ps`, `pgrep`, …) and of the newest one in the queue, then writes `w`
-to `/proc/sysrq-trigger` (every blocked task's stack goes to the kernel log) and keeps the last
+that are not `/proc` readers (`ps`, `pgrep`, …) and of the newest one in the queue, the kernel stacks
+of every task in the memory-lock / fault / 9p path (the holder of the lock is among them), then -
+where the kernel has sysrq (WSL's has not) - writes `w` to `/proc/sysrq-trigger` and keeps the last
 `evidence_dmesg` (300) lines of `dmesg`, all under `<state>/evidence/<time>_<pid>/` with an
 `info.json`; files are fsynced. Once per pile-up (while that process is still in D, also across a
-watch restart). Root without a password: `wsl.exe -d <distro> -u root` under WSL, `sudo -n`
+watch restart). Root without a password: `wsl.exe -d <distro> -u root -e sh -c …` under WSL (`-e`: with
+`--` a login shell would expand the line a second time), `sudo -n`
 elsewhere; without it the record says so and gives the command to run by hand. `who` shows
 `evidence kept: <path>` or `evidence not taken (…); by hand: …` for 12 h.
 

@@ -2314,7 +2314,7 @@ def wsl_exe():
 
 def root_argv(inner):
     """argv that runs `sh -c inner` as root without a password, or (None, why). Under WSL that is
-    `wsl.exe -d <distro> -u root` (no sudo password involved); elsewhere `sudo -n` (fails at once
+    `wsl.exe -d <distro> -u root -e` (no sudo password involved); elsewhere `sudo -n` (fails at once
     instead of asking)."""
     if is_wsl():
         exe, distro = wsl_exe(), wsl_distro()
@@ -2322,7 +2322,9 @@ def root_argv(inner):
             return None, "wsl.exe not found"
         if not distro:
             return None, "WSL distro name unknown (set mounts.distro in the config)"
-        return [exe, "-d", distro, "-u", "root", "--", "sh", "-c", inner], ""
+        # -e: run sh directly. With `--` wsl.exe hands the line to a login shell first, which expands
+        # every $var in it a second time (the evidence loop came back empty that way)
+        return [exe, "-d", distro, "-u", "root", "-e", "sh", "-c", inner], ""
     if not shutil.which("sudo"):
         return None, "no sudo"
     return ["sudo", "-n", "sh", "-c", inner], ""
