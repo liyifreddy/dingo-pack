@@ -482,6 +482,23 @@ def pid_alive(pid, start=None):
     return True
 
 
+def d_proc_age(start_ticks, btime, t):
+    """Seconds since the process started (stat field 22 is ticks after boot), or None."""
+    try:
+        return max(0, int(t - (btime + int(start_ticks) / CLK)))
+    except (TypeError, ValueError):
+        return None
+
+
+def d_secs_text(b):
+    """'42 s', or 'at least 8 s (process 5400 s old)' when the process was already in D as the watch started."""
+    secs = b.get("secs", 0)
+    if not b.get("floor"):
+        return f"{secs} s"
+    age = b.get("age")
+    return f"at least {secs} s" + (f" (process {age} s old)" if age is not None and age > secs else "")
+
+
 def boot_time():
     if os.environ.get("DINGO_FAKE_BTIME"):
         return float(os.environ["DINGO_FAKE_BTIME"])
@@ -2805,12 +2822,13 @@ def stamp_ahead(line, seen):
 
 
 # Default status line and state words: 'Status: running - training step 3' (also 'Status 14:05: waiting',
-# '**Status:** blocked'). The words are running / waiting / blocked / done / closed; only `running`
+# '**Status:** blocked', '- Status: done', '[Status 14:05] running · step 3'). The words are running / waiting / blocked / done / closed; only `running`
 # is checked for a stall: waiting and blocked are already asking for someone, done / closed are over.
 # Logs written in another convention set watch.status_word_regex (first group = the word) and
 # watch.stall_words; examples/status-words-zh.json is one.
-DEFAULT_STATUS_REGEX = r"^\s*(?:[>*_#]+\s*)*Status\b"
-DEFAULT_STATUS_WORD_REGEX = r"(?i)^\s*(?:[>*_#]+\s*)*Status\b[^\n]{0,40}?:(?!\d)\s*(?:[*_]+\s*)?([a-z][\w-]*)"
+DEFAULT_STATUS_REGEX = r"^\s*(?:[->*_#]+\s*)*\[?\s*Status\b"
+DEFAULT_STATUS_WORD_REGEX = (r"(?i)^\s*(?:[->*_#]+\s*)*(?:\[\s*Status\b[^\]\n]{0,40}\]\s*:?"
+                             r"|Status\b[^\n]{0,40}?:(?!\d))\s*(?:[*_]+\s*)?([a-z][\w-]*)")
 DEFAULT_STALL_WORDS = ["running"]
 
 
@@ -5013,6 +5031,7 @@ class Watcher:
         self.resumes = {}         # "pid:start" -> automatic resumes so far; survives pause cycles and restarts
         self.blocked = {}         # pid -> processes in state D that we refused to read
         self.throttle = None      # set while our own probes are stuck: {"since", "pids", "n", "msg"}
+        self.first_scan = None    # t of this watch's first D scan: a D process already there is "at least" that old
         self.cur_interval = wc["interval"]
         old = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
         for r in old.get("stopped") or []:   # a restarted watch keeps track of what it paused
@@ -5152,6 +5171,9 @@ class Watcher:
         # Many in D (see stuck_heavy): `stat` only, and the ancestor walk for at most stuck_scan_max
         # new ones; the others are kept as "pending" and walked in the next scans.
         heavy = len(dlist) > wc["stuck_heavy"]
+        if self.first_scan is None:
+            self.first_scan = t
+        btime = boot_time()
         walked = pending = 0
         comms = {}
         for pid, p, ppid, rss in dlist:
@@ -5174,6 +5196,10 @@ class Watcher:
             pending += wait
             stuck[pid] = {"pid": pid, "comm": p["comm"], "ppid": ppid, "rss": rss, "session": sess, "tag": tag,
                           "pending": wait, "since": prev.get("since") or t, "start": p["start"],
+                          # already in D when this watch started: the real time in D is unknown (a restart
+                          # once showed a 1.5 h one as "8 s"), so the seconds are a floor and the age is shown
+                          "floor": prev.get("floor", t == self.first_scan),
+                          "age": d_proc_age(p["start"], btime, t),
                           "syscall": prev.get("syscall", ""), "wchan": prev.get("wchan", ""),
                           "fds": prev.get("fds", []), "kill_pending": prev.get("kill_pending"),
                           "detailed": prev.get("detailed", False), "chain": prev.get("chain")}
@@ -5214,7 +5240,7 @@ class Watcher:
             for b in sorted(alarm.values(), key=lambda b: -b["secs"])[:3]:
                 self.alert(("stuck", b["pid"]), "kernel-stuck", pid=b["pid"], session=b["session"], rss=b["rss"],
                            chain=b["chain"],
-                           msg=(f"pid {b['pid']} ({b['comm']}) is stuck in the kernel (state D {b['secs']} s, "
+                           msg=(f"pid {b['pid']} ({b['comm']}) is stuck in the kernel (state D {d_secs_text(b)}, "
                                 f"syscall {b['syscall'] or '?'}, wchan {b['wchan'] or '?'}"
                                 + (", SIGKILL pending but not delivered" if b["kill_pending"] else "") +
                                 f"). It cannot be killed until the kernel releases it, and reads of its "
@@ -5365,6 +5391,7 @@ class Watcher:
                   "stopped": [], "auto_resumes": dict(self.resumes), "stalled": list(getattr(self, "stalled", [])), "events": self.events[-10:], "nprocs": len(procs),
                   "selflock": list(getattr(self, "selflock", [])),
                   "blocked": [{"pid": b["pid"], "comm": b["comm"], "session": b["session"], "secs": b["secs"],
+                               "floor": b.get("floor", False), "age": b.get("age"),
                                "chain": b.get("chain"),
                                "syscall": b["syscall"], "wchan": b["wchan"], "fds": b["fds"],
                                "kill_pending": b["kill_pending"], "rss": b["rss"], "net": b["net"]}
@@ -5713,7 +5740,7 @@ def watch_summary_lines():
         if st.get("blocked_net"):
             lines.append(f"  {st['blocked_net']} in D waiting on a network / 9p disk (slow I/O; alerted only past stuck_net_secs)")
         for b in blocked[:3]:
-            lines.append(f"  stuck pid {b['pid']} {b['comm']} {b.get('session') or '?'} {b.get('secs', 0)} s"
+            lines.append(f"  stuck pid {b['pid']} {b['comm']} {b.get('session') or '?'} {d_secs_text(b)}"
                          f" in D (syscall {b.get('syscall') or '?'}"
                          + (", SIGKILL pending - cannot die until the kernel lets go" if b.get("kill_pending") else "")
                          + ") - reading its /proc blocks; do not run ps / who against it")

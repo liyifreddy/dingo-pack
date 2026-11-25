@@ -15,6 +15,8 @@
 - **A status from before this boot is not "STUCK".** For 15 min after the machine starts, a watch / guard status left by the previous boot (the laptop slept with WSL in it) says its last scan was before the restart, instead of "STUCK" / "STALE" (11-23: "watch stuck 439 min" was a machine that was off).
 - **The guard's restart of a stuck watch is also a `watch-stuck` event** in the watch's event stream, not only a line in the guard's log.
 - Self-test: `selftest_d091.py` (dropped drive in doctor / who / who --json, parent chains and starters over a fake /proc with FIFOs for D processes, status from before this boot); `t_watch_guard` checks the `watch-stuck` event.
+- **Seconds in D survive a watch restart honestly.** A process already in D at the watch's first scan is shown as "at least N s (process M s old)" - its age from `stat` field 22 and the boot time - in events, `status.json` (`floor`, `age`) and `who`, instead of a fresh "8 s" for one stuck 1.5 h.
+- **Status lines in more forms.** The default reads `- Status: done`, `[Status 14:05] running · …` and `**Status:** blocked` besides `Status: running`; `examples/status-words-zh.json` reads its bracket form and the plain `label: word` form, with or without a time or a leading `- `, so a plain handover line written after an older running line is the current one (a closed session was reported as stalled for 10.6 h). Self-test: `selftest_d092.py`.
 - README quick start is three steps: install, `dingo-pack doctor` (do what it lists), use (English, Chinese, German).
 - Self-test: `t_setup_missing` (doctor with each kind of gap and with none; guard install / repeated install / uninstall / no crontab) and eight hook refusal-text cases.
 
