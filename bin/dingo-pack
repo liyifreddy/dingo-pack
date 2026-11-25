@@ -6549,7 +6549,7 @@ def cmd_watch(args):
                 try:
                     # the watch remounts dropped drives; while it is down the guard does (only then: a probe
                     # stuck on a hung mount would keep this short-lived cron process from ever exiting)
-                    auto_remount(probe_mounts(), note=watch_note)
+                    auto_remount(note=watch_note)           # probes only when auto_remount is on
                 except Exception as e:                   # noqa: BLE001
                     eprint(f"dingo-pack watch guard: remount check failed: {e!r}")
                 g["ok"], g["detail"] = guard_restart(pid, st.get("t") or 0)
