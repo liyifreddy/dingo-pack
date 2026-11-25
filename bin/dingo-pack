@@ -2473,14 +2473,22 @@ def evidence_dir():
 
 
 def evidence_inner(pids, dmesg_n):
-    """Root shell line, read-only: kernel stack + wchan of each pid, then sysrq-w (every blocked task's
-    stack into the kernel log - it writes only the log) and the tail of dmesg. Sections are marked."""
+    """Root shell line, read-only: kernel stack + wchan of each pid, the stacks of all tasks in the
+    memory-lock / fault / 9p path, then sysrq-w where the kernel has it (every blocked task's stack into
+    the kernel log - it writes only the log) and the tail of dmesg. Sections are marked."""
     pr = PROC_ROOT
     parts = []
     for p in pids:
         parts.append(f"echo '=== stack {p}'; timeout 5 cat {pr}/{int(p)}/stack 2>&1")
         parts.append(f"echo '=== wchan {p}'; timeout 5 cat {pr}/{int(p)}/wchan 2>&1; echo")
-    parts.append(f"echo w > {pr}/sysrq-trigger 2>&1; sleep 1")
+    # every task whose kernel stack is in the memory-lock / fault / 9p path: the holder of the lock the
+    # root waits for is among them (reading `stack` takes no lock of the target's memory). WSL's kernel
+    # has no sysrq (CONFIG_MAGIC_SYSRQ off), so this is the part that names the holder there.
+    parts.append(f"echo '=== tasks'; for t in {pr}/[0-9]*/task/[0-9]*; do s=$(cat $t/stack 2>/dev/null) || continue; "
+                 f"case \"$s\" in *rwsem*|*mmap*|*p9_*|*v9fs*|*fault*|*gup*|*remote_vm*|*brk*) "
+                 f"echo \"--- $t $(cat $t/comm 2>/dev/null) $(cut -d')' -f2 $t/stat 2>/dev/null | cut -c2)\"; "
+                 f"echo \"$s\";; esac; done")
+    parts.append(f"if [ -e {pr}/sysrq-trigger ]; then echo w > {pr}/sysrq-trigger; sleep 1; fi")
     parts.append(f"echo '=== dmesg'; timeout 10 dmesg -T 2>&1 | tail -n {int(dmesg_n)}")
     return "; ".join(parts)
 

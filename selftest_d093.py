@@ -49,6 +49,7 @@ if mode == "evidence":
     for p in re.findall(r"'=== stack (\\d+)'", inner):
         print(f"=== stack {{p}}"); print("[<0>] rwsem_down_write_slowpath+0x1f0/0x4a0"); print("[<0>] __do_sys_brk+0x5a/0x3a0")
         print(f"=== wchan {{p}}"); print("rwsem_down_write_slowpath")
+    print("=== tasks"); print("--- /proc/77/task/78 python3 S"); print("[<0>] p9_client_rpc+0x1/0x2")
     print("=== dmesg"); print("[Wed Nov 25 18:02:00 2026] sysrq: Show Blocked State")
 """)
 os.chmod(os.path.join(FAKEBIN, "wsl.exe"), 0o755)
@@ -277,16 +278,18 @@ inner = cs[0][-1] if cs else ""
 check("24 in D behind one: one root call", len(cs) == 1 and cs[0][:6] == ["-d", "Ubuntu-24.04", "-u", "root", "--", "sh"],
       (cs, r.stderr[-400:]))
 check("... the root is the longest in D (49765), not the oldest process (curl 11783, in D later); stacks and wchan "
-      "of the root, of the other non-ps one (curl) and of one queued (the newest ps, 50023), "
+      "of the root, of the other non-ps one (curl) and of one queued (the newest ps, 50023), the stacks of all tasks in "
+      "the lock / fault / 9p path, "
       "then sysrq-w and the last 300 lines of dmesg",
       f"{PROC}/49765/stack" in inner and f"{PROC}/49765/wchan" in inner and f"{PROC}/50023/stack" in inner
       and f"{PROC}/11783/stack" in inner
-      and f"echo w > {PROC}/sysrq-trigger" in inner and "tail -n 300" in inner, inner)
+      and f"echo w > {PROC}/sysrq-trigger" in inner and f"if [ -e {PROC}/sysrq-trigger ]" in inner
+      and f"for t in {PROC}/[0-9]*/task/[0-9]*" in inner and "tail -n 300" in inner, inner)
 last = rjson(os.path.join(h5, "state", "evidence", "last.json"))
 ed = last.get("path") or ""
 files = sorted(os.listdir(ed)) if ed and os.path.isdir(ed) else []
 check("evidence/<time>_49765/ holds the stacks, wchans, dmesg tail and info.json",
-      os.path.basename(ed).endswith("_49765") and files == ["dmesg.txt", "info.json", "stack_11783.txt", "stack_49765.txt", "stack_50023.txt",
+      os.path.basename(ed).endswith("_49765") and files == ["dmesg.txt", "info.json", "stack_11783.txt", "stack_49765.txt", "stack_50023.txt", "tasks.txt",
                                                              "wchan_11783.txt", "wchan_49765.txt", "wchan_50023.txt"]
       and "rwsem_down_write_slowpath" in open(os.path.join(ed, "stack_49765.txt")).read(), (ed, files))
 info = rjson(os.path.join(ed, "info.json")) if ed else {}
