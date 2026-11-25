@@ -1233,11 +1233,12 @@ def status_info(args=None):
 def cmd_who(args):
     info = status_info(args)
     info["mounts"] = probe_mounts(float(os.environ.get("DINGO_PROBE_TIMEOUT_S", "2")))
+    info["remounts"] = read_json(remount_file(), {}) or {}
     if getattr(args, "json", False):
         print(json.dumps(info, ensure_ascii=False, default=str))
         return EXIT_OK
     cfg = config()
-    for line in mount_alert_lines(info.get("mounts") or []):
+    for line in mount_alert_lines(info.get("mounts") or []) + remount_lines(info.get("mounts") or []):
         print(line)
     total, avail = info["total"], info["avail"]
     table = proc_table()
@@ -2180,6 +2181,12 @@ def dmesg_lines():
 
 def probe_mount(path):
     gone = os.environ.get("DINGO_FAKE_ENODEV", "")
+    if os.environ.get("DINGO_FAKE_ENODEV_FILE"):
+        try:
+            with open(os.environ["DINGO_FAKE_ENODEV_FILE"]) as f:
+                gone = f.read().strip()
+        except OSError:
+            gone = ""
     if gone and path in gone.split(os.pathsep):   # (self-test only) a drive that dropped out
         raise OSError(errno.ENODEV, os.strerror(errno.ENODEV), path)
     if os.path.isdir(path):
@@ -2225,13 +2232,10 @@ def remount_cmd(mp):
     """The command that brought a dropped Windows drive back under WSL: lazy unmount, then mount drvfs
     again with the options it had (11-22: G: dropped out, Windows had it, WSL said "No such device"
     until this). Run from inside WSL; wsl.exe -u root needs no sudo password. None if not a drive."""
-    src, opts = mount_options(mp)
-    m = re.search(r"path=([A-Za-z]):", opts) or re.match(r"([A-Za-z]):", src)
-    if not m:
+    inner = remount_inner(mp)
+    if not inner:
         return None
-    keep = [o for o in opts.replace(";", ",").split(",") if o.split("=")[0] in DRVFS_KEEP]
-    distro = os.environ.get("WSL_DISTRO_NAME") or "<distro>"
-    inner = f'umount -l {mp}; mount -t drvfs "{m.group(1).upper()}:\\\\" {mp}' + (f" -o {','.join(keep)}" if keep else "")
+    distro = wsl_distro() or "<distro>"
     return f"wsl.exe -d {distro} -u root -- sh -c '{inner}'"
 
 
@@ -2266,6 +2270,316 @@ def mount_alert_lines(rows):
         lines.append(f"MOUNT {mp} ({fstype}): {detail} - {what}. "
                      + (f"Remount: {cmd}" if cmd else "Restart WSL (wsl --shutdown) to get it back."))
     return lines
+
+
+# ---------------------------------------------------------------- acting as root (remount, evidence)
+
+def wsl_distro():
+    """The WSL distro name: the env (an interactive shell has it), else config mounts.distro, else the
+    one remembered from the last time a shell ran dingo-pack (cron has no WSL_DISTRO_NAME)."""
+    path = os.path.join(state_dir(), "wsl_distro")
+    d = os.environ.get("WSL_DISTRO_NAME")
+    if d:
+        try:
+            with open(path) as f:
+                known = f.read().strip()
+        except OSError:
+            known = ""
+        if known != d:
+            try:
+                write_atomic(path, d + "\n")
+            except OSError:
+                pass
+        return d
+    d = str((config().get("mounts") or {}).get("distro") or "")
+    if d:
+        return d
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def wsl_exe():
+    """wsl.exe: on PATH in a shell; under cron PATH has no Windows dirs, so try the usual place."""
+    p = shutil.which("wsl.exe")
+    if p:
+        return p
+    for c in ("/mnt/c/Windows/System32/wsl.exe", "/mnt/c/WINDOWS/system32/wsl.exe"):
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def root_argv(inner):
+    """argv that runs `sh -c inner` as root without a password, or (None, why). Under WSL that is
+    `wsl.exe -d <distro> -u root` (no sudo password involved); elsewhere `sudo -n` (fails at once
+    instead of asking)."""
+    if is_wsl():
+        exe, distro = wsl_exe(), wsl_distro()
+        if not exe:
+            return None, "wsl.exe not found"
+        if not distro:
+            return None, "WSL distro name unknown (set mounts.distro in the config)"
+        return [exe, "-d", distro, "-u", "root", "--", "sh", "-c", inner], ""
+    if not shutil.which("sudo"):
+        return None, "no sudo"
+    return ["sudo", "-n", "sh", "-c", inner], ""
+
+
+def run_root(inner, timeout=30.0):
+    """(ok, stdout, why). Bounded; never asks for a password."""
+    argv, why = root_argv(inner)
+    if not argv:
+        return False, "", why
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, "", f"no answer within {timeout:g} s"
+    except OSError as e:
+        return False, "", str(e)
+    if r.returncode:
+        return False, r.stdout, (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1][:200]
+    return True, r.stdout, ""
+
+
+# ---------------------------------------------------------------- automatic remount of a dropped drive
+
+def mounts_config(cfg=None):
+    m = dict(((cfg if cfg is not None else config()).get("mounts") or {}))
+    e = os.environ.get("DINGO_AUTO_REMOUNT")
+    if e:
+        m["auto_remount"] = e not in ("0", "false", "no", "")
+    return {"auto_remount": bool(m.get("auto_remount", False)),     # off unless asked for
+            "max_tries": int(float(m.get("remount_max", 3))),       # per mount within remount_window s
+            "window": float(m.get("remount_window", 600)),
+            "every": float(m.get("check_every", 30)),               # how often the watch probes the mounts
+            "verify_s": float(m.get("verify_s", 5))}
+
+
+def remount_inner(mp):
+    """The root shell line that brings a dropped Windows drive back (see remount_cmd), or None."""
+    src, opts = mount_options(mp)
+    m = re.search(r"path=([A-Za-z]):", opts) or re.match(r"([A-Za-z]):", src)
+    if not m:
+        return None
+    keep = [o for o in opts.replace(";", ",").split(",") if o.split("=")[0] in DRVFS_KEEP]
+    return (f'umount -l {shlex.quote(mp)}; mount -t drvfs "{m.group(1).upper()}:\\\\" {shlex.quote(mp)}'
+            + (f" -o {','.join(keep)}" if keep else ""))
+
+
+def remount_file():
+    return os.path.join(state_dir(), "remount.json")
+
+
+def auto_remount(rows=None, cfg=None, dry=False, note=None):
+    """Remount each drive that is `gone` (never a `hung` one: a remount under a hung reader can wedge
+    the whole mount table). At most max_tries per mount within `window` s; each try is proved with a
+    bounded read before it counts as done. Records in remount.json (shared by watch and guard; a lock
+    keeps them from trying at the same moment). Returns the list of records made this call."""
+    mc = mounts_config(cfg)
+    if not mc["auto_remount"]:
+        return []
+    rows = probe_mounts() if rows is None else rows
+    gone = [r for r in rows if r[2] == "gone"]
+    if not gone:
+        return []
+    made = []
+    try:
+        lk = open(os.path.join(state_dir(), "remount.lock"), "a+")
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        return []
+    try:
+        rec = read_json(remount_file(), {}) or {}
+        for mp, fstype, _, detail in gone:
+            r = rec.setdefault(mp, {})
+            t = now()
+            tries = [x for x in r.get("tries") or [] if t - x < mc["window"]]
+            if not r.get("down_since") or r.get("state") == "ok":
+                r["down_since"] = t
+            inner = remount_inner(mp)
+            r.update(fstype=fstype, detail=detail, cmd=remount_cmd(mp))
+            if not inner:
+                r.update(state="manual", why="not a Windows drive: no remount command known")
+                continue
+            if len(tries) >= mc["max_tries"]:
+                if r.get("state") != "gave-up":
+                    r.update(state="gave-up", why=f"{len(tries)} tries within {mc['window'] / 60:g} min failed")
+                    made.append(dict(r, mount=mp))
+                continue
+            if dry:
+                r.update(state="dry-run", why="dry run: would remount")
+                continue
+            tries.append(t)
+            r["tries"] = tries
+            ok, out, why = run_root(inner, timeout=30)
+            if ok:
+                st, val = run_timed(lambda mp=mp: probe_mount(mp), mc["verify_s"], key=("remount-verify", mp))
+                if st != "ok":
+                    ok, why = False, ("still unreadable after remount: "
+                                      + (str(val) if st == "error" else f"no answer within {mc['verify_s']:g} s"))
+            r.update(t=now(), state="ok" if ok else "failed", why=why, n=len(tries))
+            made.append(dict(r, mount=mp))
+            if note:
+                if ok:
+                    note("remounted", mount=mp, down_since=r["down_since"],
+                         msg=f"{mp} dropped out ({detail}) at {hhmm(r['down_since'])}; remounted automatically at "
+                             f"{hhmm(r['t'])} and it answers again")
+                else:
+                    note("remount-failed", mount=mp, n=len(tries),
+                         msg=f"{mp} dropped out ({detail}); automatic remount {len(tries)}/{mc['max_tries']} failed: "
+                             f"{why}. By hand: {r['cmd']}")
+        try:
+            write_atomic(remount_file(), json.dumps(rec, ensure_ascii=False))
+        except OSError:
+            pass
+    finally:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+            lk.close()
+        except OSError:
+            pass
+    return made
+
+
+def remount_lines(rows, within=6 * 3600):
+    """who lines about automatic remounts in the last `within` s:
+    'MOUNT /mnt/g dropped out at 11-25 18:02, remounted automatically at 11-25 18:03'."""
+    rec = read_json(remount_file(), {}) or {}
+    states = {r[0]: r[2] for r in rows or []}
+    out = []
+    for mp, r in sorted(rec.items()):
+        if not isinstance(r, dict) or now() - float(r.get("t") or r.get("down_since") or 0) > within:
+            continue
+        if r.get("state") == "ok" and states.get(mp, "ok") == "ok":
+            out.append(f"MOUNT {mp} dropped out at {hhmm(r.get('down_since'))}, remounted automatically at "
+                       f"{hhmm(r.get('t'))}")
+        elif r.get("state") in ("failed", "gave-up") and states.get(mp) == "gone":
+            out.append(f"  auto-remount of {mp}: {r.get('state')} ({r.get('n', 0)} tries; {r.get('why')})")
+    return out
+
+
+# ---------------------------------------------------------------- evidence when D piles up
+
+# processes that only read /proc and pile up behind the real holder: not candidates for the root
+D_READERS = ("ps", "pgrep", "pkill", "top", "htop", "pidof", "w", "procps", "btop")
+
+
+def evidence_dir():
+    return os.path.join(state_dir(), "evidence")
+
+
+def evidence_inner(pids, dmesg_n):
+    """Root shell line, read-only: kernel stack + wchan of each pid, then sysrq-w (every blocked task's
+    stack into the kernel log - it writes only the log) and the tail of dmesg. Sections are marked."""
+    pr = PROC_ROOT
+    parts = []
+    for p in pids:
+        parts.append(f"echo '=== stack {p}'; timeout 5 cat {pr}/{int(p)}/stack 2>&1")
+        parts.append(f"echo '=== wchan {p}'; timeout 5 cat {pr}/{int(p)}/wchan 2>&1; echo")
+    parts.append(f"echo w > {pr}/sysrq-trigger 2>&1; sleep 1")
+    parts.append(f"echo '=== dmesg'; timeout 10 dmesg -T 2>&1 | tail -n {int(dmesg_n)}")
+    return "; ".join(parts)
+
+
+def take_evidence(root, queued, info, dmesg_n=300, timeout=40.0):
+    """Keep the kernel's view of a D pile-up in <state>/evidence/<time>_<root pid>/. Returns
+    {"path", "ok", "why", "manual"}. Read-only: nothing is killed or changed."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now()))
+    d = os.path.join(evidence_dir(), f"{stamp}_{int(root)}")
+    os.makedirs(d, exist_ok=True)
+    pids = [int(root)] + [int(q) for q in queued if q and int(q) != int(root)][:5]
+    inner = evidence_inner(pids, dmesg_n)
+    argv, _ = root_argv(inner)
+    manual = " ".join(shlex.quote(a) for a in argv) if argv else f"sudo sh -c {shlex.quote(inner)}"
+    ok, out, why = run_root(inner, timeout=timeout)
+    files = []
+    if out:
+        cur, buf = None, []
+
+        def flush():
+            if cur:
+                name = cur.replace(" ", "_") + ".txt"
+                # fsynced: twice the machine was shut down minutes into a pile-up, and the
+                # evidence is wanted exactly then
+                write_atomic(os.path.join(d, name), "\n".join(buf).rstrip() + "\n")
+                files.append(name)
+        for line in out.splitlines():
+            if line.startswith("=== "):
+                flush()
+                cur, buf = line[4:].strip(), []
+            else:
+                buf.append(line)
+        flush()
+    got_stack = any(f.startswith("stack_") for f in files)
+    res = {"path": d, "ok": bool(ok and got_stack), "why": why or ("" if got_stack else "no stack in the output"),
+           "manual": manual, "files": files, "t": now(), "root": int(root), "queued": pids[1:]}
+    write_atomic(os.path.join(d, "info.json"), json.dumps(dict(info, **res), ensure_ascii=False, default=str))
+    return res
+
+
+def evidence_text(ev):
+    if not ev:
+        return ""
+    if ev.get("ok"):
+        return f"evidence kept: {ev.get('path')}"
+    return f"evidence not taken ({ev.get('why') or '?'}); by hand: {ev.get('manual')}"
+
+
+# ---------------------------------------------------------------- heavy I/O on a network / 9p mount
+
+def proc_io(pid):
+    """rchar + wchar of a process (all its read()/write() bytes, pipes included: 9p I/O does not show
+    in read_bytes / write_bytes, which count only the block layer). /proc/<pid>/io does not touch
+    the process's memory; still never read for one in D. None if unreadable."""
+    try:
+        with open(proc_path(pid, "io")) as f:
+            v = dict(line.split(":", 1) for line in f if ":" in line)
+        return int(v["rchar"]) + int(v["wchar"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def proc_cwd(pid):
+    try:
+        return os.readlink(proc_path(pid, "cwd"))
+    except OSError:
+        return None
+
+
+def mount_of(path, mps):
+    """The longest mount point in mps that holds path, or None."""
+    best = None
+    for mp in mps:
+        if path == mp or path.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) > len(best):
+                best = mp
+    return best
+
+
+def fds_on(pid, mps, cap=2000):
+    """How many open files of a process are on one of these mounts (readlink only; bounded)."""
+    n = 0
+    try:
+        names = os.listdir(proc_path(pid, "fd"))[:cap]
+    except OSError:
+        return 0
+    for fd in names:
+        try:
+            if mount_of(os.readlink(os.path.join(proc_path(pid, "fd"), fd)), mps):
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def mntio_text(x):
+    return (f"pid {x['pid']} · {x['comm']} · {x['rate'] / MIB:.0f} MB/min"
+            + (f" · {x['fds']} files open there" if x.get("fds") else "")
+            + (f" · for {x['secs'] / 60:.0f} min" if x.get("secs", 0) >= 60 else ""))
 
 
 def find_wslconfig():
@@ -4741,7 +5055,8 @@ def watch_config(cfg=None, total=None):
     w = dict(cfg.get("watch") or {})
     for k in ("warn", "stop", "kill", "interval", "min_target", "grow_warn", "grow_window", "unowned", "resume_hold",
               "stall_h", "stall_every", "stuck_secs", "stuck_net_secs", "stuck_heavy", "stuck_scan_max", "stuck_probe_max", "slow_interval", "crash_max", "crash_window",
-              "respawn_delay", "odd_max", "odd_window"):
+              "respawn_delay", "odd_max", "odd_window", "evidence", "evidence_min", "evidence_dmesg",
+              "mntio", "mntio_mb", "mntio_window", "mntio_every", "mntio_fds", "mntio_alert_after"):
         e = os.environ.get("DINGO_WATCH_" + k.upper())
         if e:
             w[k] = e
@@ -4800,8 +5115,29 @@ def watch_config(cfg=None, total=None):
         # before a SIGSEGV) - exit and let the supervisor start a fresh one.
         "odd_max": int(float(w.get("odd_max", 2))),
         "odd_window": float(w.get("odd_window", 60)),
+        # evidence_min or more processes in D: once per pile-up, read as root (read-only) the kernel stack
+        # and wchan of the oldest one and of one queued behind it, plus sysrq-w + the dmesg tail, into
+        # <state>/evidence/. Twice the pile-up's cause was a process waiting on its own memory lock and
+        # nobody had root at hand to see why. Off unless asked for (it runs a root command).
+        "evidence": as_bool(w.get("evidence", False)),
+        "evidence_min": int(float(w.get("evidence_min", 20))),
+        "evidence_dmesg": int(float(w.get("evidence_dmesg", 300))),
+        # heavy read/write on a network / 9p mount (a Windows drive under WSL): every mntio_every s read
+        # /proc/<pid>/io and cwd of each process (never one in D); a process whose cwd is on such a mount
+        # and that moved more than mntio_mb MB per minute over mntio_window s, or holds mntio_fds files
+        # there, is listed in who; past mntio_alert_after s an event. Only reported, never stopped.
+        "mntio": as_bool(w.get("mntio", True)),
+        "mntio_mb": float(w.get("mntio_mb", 500)),
+        "mntio_window": float(w.get("mntio_window", 60)),
+        "mntio_every": float(w.get("mntio_every", 10)),
+        "mntio_fds": int(float(w.get("mntio_fds", 500))),
+        "mntio_alert_after": float(w.get("mntio_alert_after", 300)),
     }
     return out
+
+
+def as_bool(v):
+    return v if isinstance(v, bool) else str(v).strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def watch_dir():
@@ -5033,6 +5369,9 @@ class Watcher:
         self.throttle = None      # set while our own probes are stuck: {"since", "pids", "n", "msg"}
         self.first_scan = None    # t of this watch's first D scan: a D process already there is "at least" that old
         self.cur_interval = wc["interval"]
+        self.mntio_hist, self.mntio, self.mntio_t, self.mount_t = {}, [], 0.0, 0.0
+        self.bg = []              # background evidence threads (joined by `watch --once`)
+        self.evidence_last = read_json(os.path.join(evidence_dir(), "last.json"), {}) or {}
         old = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
         for r in old.get("stopped") or []:   # a restarted watch keeps track of what it paused
             if pid_alive(r.get("pid"), r.get("start")) and (proc_info(r["pid"]) or ("", ""))[1] == "T":
@@ -5129,6 +5468,119 @@ class Watcher:
             return
         self.alerted[key] = now()
         self.event(kind, **kw)
+
+    # -- D pile-up evidence, heavy I/O on network mounts, dropped drives
+    def evidence_check(self, stuck, groups, starters, scmd):
+        """Once per pile-up (keyed by its oldest D process, kept across watch restarts): when at least
+        evidence_min processes wait behind it, take the root-only evidence in the background."""
+        wc = self.wc
+        if not wc["evidence"] or len(stuck) - 1 < wc["evidence_min"]:
+            return None
+        # the root: the longest in D as this watch saw it (then the oldest process). Not simply the oldest
+        # process - one started hours ago can have entered D a minute ago behind the real one.
+        root = min(stuck.values(), key=lambda b: (b["since"], b["start"], b["pid"]))
+        key = f"{root['pid']}:{root['start']}"
+        # one pile-up = as long as the root of the last evidence is still in D (a restarted watch sees all
+        # D at once and may pick another root: still the same pile-up)
+        if self.evidence_last.get("key") in {f"{b['pid']}:{b['start']}" for b in stuck.values()}:
+            return None
+        others = [b for b in stuck.values() if b["pid"] != root["pid"]]
+        # also the other non-reader processes in D (11-25: curl, python3 and pgrep among 270 ps): one of
+        # them may be the real holder; then one reader at the back of the queue
+        cands = sorted((b for b in others if b["comm"] not in D_READERS), key=lambda b: (b["since"], b["start"], b["pid"]))[:3]
+        queued = max(others, key=lambda b: (b["start"], b["pid"])) if others else None
+        extra = [b["pid"] for b in cands] + ([queued["pid"]] if queued and queued not in cands else [])
+        info = {"key": key, "n_d": len(stuck), "groups": groups,
+                "starters": {k: {"n": v, "cmd": scmd.get(k, "")} for k, v in starters.items()},
+                "root_proc": {k: root.get(k) for k in ("pid", "comm", "chain", "syscall", "wchan", "secs", "age")},
+                "queued_proc": ({k: queued.get(k) for k in ("pid", "comm", "chain", "syscall", "wchan", "secs")}
+                                if queued else None),
+                "other_d": [{k: b.get(k) for k in ("pid", "comm", "chain", "syscall", "wchan", "secs")} for b in cands]}
+        self.evidence_last = {"key": key, "t": now(), "state": "taking", "root": root["pid"]}
+        try:
+            os.makedirs(evidence_dir(), exist_ok=True)
+            write_atomic(os.path.join(evidence_dir(), "last.json"), json.dumps(self.evidence_last))
+        except OSError:
+            pass
+        import threading
+
+        def go():
+            try:
+                res = take_evidence(root["pid"], extra, info,
+                                    dmesg_n=wc["evidence_dmesg"])
+            except Exception as e:                       # noqa: BLE001 - side feature, never kills the watch
+                res = {"ok": False, "why": repr(e)[:200], "manual": "", "path": ""}
+            self.evidence_last = dict(res, key=key, state="done")
+            try:
+                write_atomic(os.path.join(evidence_dir(), "last.json"),
+                             json.dumps(self.evidence_last, ensure_ascii=False, default=str))
+            except OSError:
+                pass
+            self.event("kernel-stuck-evidence", pid=root["pid"], n=len(stuck), path=res.get("path"), ok=res.get("ok"),
+                       msg=(f"{len(stuck)} processes in D behind pid {root['pid']} ({root['comm']}): "
+                            + evidence_text(res)))
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        self.bg.append(th)
+        return th
+
+    def mntio_scan(self, procs, t):
+        """Who reads / writes a lot on a network or 9p mount (see mntio_* in watch_config)."""
+        wc = self.wc
+        if not wc["mntio"] or t - self.mntio_t < wc["mntio_every"]:
+            return self.mntio
+        self.mntio_t = t
+        mps = [mp for mp, _ in mounts()]
+        found = []
+        for pid in list(self.mntio_hist):
+            if pid not in procs or self.mntio_hist[pid]["start"] != procs[pid]["start"]:
+                del self.mntio_hist[pid]
+        if not mps:
+            self.mntio = []
+            return self.mntio
+        win = wc["mntio_window"]
+        for pid, pr in procs.items():
+            if pr["state"] in STUCK_STATES:
+                continue
+            cwd = proc_cwd(pid)
+            mp = mount_of(cwd, mps) if cwd else None
+            if not mp:
+                self.mntio_hist.pop(pid, None)
+                continue
+            io = proc_io(pid)
+            h = self.mntio_hist.setdefault(pid, {"start": pr["start"], "pts": [], "since": None, "alerted": 0.0})
+            if io is not None:
+                h["pts"].append((t, io))
+                while len(h["pts"]) > 2 and t - h["pts"][1][0] >= win:
+                    h["pts"].pop(0)
+            rate = 0.0
+            if len(h["pts"]) > 1:
+                (t0, io0), (t1, io1) = h["pts"][0], h["pts"][-1]
+                if t1 - t0 >= max(wc["mntio_every"], win / 2):
+                    rate = max(0, io1 - io0) / (t1 - t0) * 60
+            fds = fds_on(pid, mps)
+            if rate > wc["mntio_mb"] * MIB or fds >= wc["mntio_fds"]:
+                h["since"] = h["since"] or t
+                x = {"pid": pid, "comm": pr["comm"], "session": pr["session"], "mount": mp, "rate": rate, "fds": fds,
+                     "secs": t - h["since"], "cmd": proc_cmdline(pid)[:80]}
+                found.append(x)
+                if x["secs"] >= wc["mntio_alert_after"] and t - h["alerted"] >= max(wc["alert_every"], 1800):
+                    h["alerted"] = t
+                    self.event("mnt-heavy-io", pid=pid, session=pr["session"], mount=mp, rate=rate, fds=fds,
+                               msg=(f"heavy I/O on {mp}: {mntio_text(x)} ({x['cmd']}) - copy the work to ~/ and "
+                                    f"run it there (a network / 9p disk is slow and can drop out)"))
+            else:
+                h["since"] = None
+        self.mntio = sorted(found, key=lambda x: -x["rate"])
+        return self.mntio
+
+    def mount_scan(self, t):
+        """Every mounts.check_every s, with mounts.auto_remount on: remount a dropped drive."""
+        mc = mounts_config()
+        if not mc["auto_remount"] or t - self.mount_t < mc["every"]:
+            return []
+        self.mount_t = t
+        return auto_remount(probe_mounts(), dry=self.dry, note=self.event)
 
     # -- one scan
     def step(self):
@@ -5256,6 +5708,10 @@ class Watcher:
                                   "See `dingo-pack stuck`; reads of their /proc block, so ps / who hung behind them."
                                 + (f" Over {wc['stuck_heavy']} in D: this watch reads only their stat now "
                                    f"(no syscall / wchan)." if heavy else "")))
+        try:
+            self.evidence_check(stuck, groups, starters, scmd)
+        except Exception as e:                           # noqa: BLE001 - side feature
+            eprint(f"dingo-pack watch: evidence failed: {e!r}")
         for pid in list(self.hist):
             if pid not in procs:
                 del self.hist[pid]
@@ -5381,6 +5837,11 @@ class Watcher:
                     self.last_action = t
                     break
         self.level = level
+        for side in (lambda: self.mntio_scan(procs, t), lambda: self.mount_scan(t)):
+            try:
+                side()
+            except Exception as e:                       # noqa: BLE001 - side features never stop the guard
+                eprint(f"dingo-pack watch: side check failed: {e!r}")
         top = sorted(sessions.items(), key=lambda kv: -kv[1]["rss"])[:12]
         self.check_throttle()
         status = {"t": t, "pid": self.me, "interval": self.cur_interval, "throttle": self.throttle, "dry_run": self.dry, "level": level,
@@ -5402,6 +5863,7 @@ class Watcher:
                   "blocked_net": sum(1 for b in stuck.values() if b["net"]),
                   "blocked_alarm": len(alarm), "stuck_secs": wc["stuck_secs"],
                   "stuck_heavy": heavy, "stuck_pending": pending,
+                  "evidence": self.evidence_last or None, "mntio": self.mntio,
                   "scan_s": round(now() - t, 2)}
         try:
             with watch_control_lock():
@@ -5753,6 +6215,13 @@ def watch_summary_lines():
         if bs and st.get("blocked_total"):
             lines.append("  started by: " + starter_text({k: v.get("n", 0) for k, v in bs.items()},
                                                          {k: v.get("cmd", "") for k, v in bs.items()}))
+        mio = st.get("mntio") or []
+        for mp in sorted({x["mount"] for x in mio}):
+            xs = [x for x in mio if x["mount"] == mp]
+            lines.append(f"  heavy I/O on {mp}: " + "; ".join(mntio_text(x) + (f" ({x['cmd'][:40]})" if x.get("cmd") else "")
+                                                       for x in xs[:3])
+                         + (f" and {len(xs) - 3} more" if len(xs) > 3 else "")
+                         + " - copy the work to ~/ and run it there")
     else:
         rs = crash_loop_mark()
         if rs:
@@ -5783,6 +6252,12 @@ def watch_summary_lines():
                          + (f" It said on exit: {guard['exited']}." if guard.get("exited") else ""))
         else:
             lines.append(f"guard: checking every {every:g} s, has started the watch {guard.get('starts', 0)} time(s)")
+    # evidence of the last D pile-up: a fact on disk, shown whether or not the watch runs now
+    ev = read_json(os.path.join(state_dir(), "evidence", "last.json"), {}) or {}
+    if ev.get("state") == "done" and now() - float(ev.get("t") or 0) < 12 * 3600:
+        lines.append(f"  D pile-up {hhmm(ev.get('t'))} (pid {ev.get('root')}): {evidence_text(ev)}")
+    elif ev.get("state") == "taking" and now() - float(ev.get("t") or 0) < 300:
+        lines.append(f"  D pile-up behind pid {ev.get('root')}: taking kernel evidence now")
     for name in (st.get("selflock") or []) if pid else []:
         lines.append(f"  self-locked: session {name} is over its cap and every one of its jobs is paused - "
                      f"it cannot recover by itself; raise the cap or stop that work")
@@ -6071,6 +6546,12 @@ def cmd_watch(args):
                                msg=(f"watch pid {pid} has not scanned for {age / 60:.1f} min (every "
                                     f"{float(st.get('interval') or 2):g} s); the guard is restarting it. "
                                     f"Processes in D: dingo-pack stuck"))
+                try:
+                    # the watch remounts dropped drives; while it is down the guard does (only then: a probe
+                    # stuck on a hung mount would keep this short-lived cron process from ever exiting)
+                    auto_remount(probe_mounts(), note=watch_note)
+                except Exception as e:                   # noqa: BLE001
+                    eprint(f"dingo-pack watch guard: remount check failed: {e!r}")
                 g["ok"], g["detail"] = guard_restart(pid, st.get("t") or 0)
                 eprint(f"dingo-pack watch guard: {g['detail']}")
                 if g["ok"]:
@@ -6212,6 +6693,8 @@ def cmd_watch(args):
         t_end = now() + w.cur_interval
         while not stop["now"] and now() < t_end:
             time.sleep(min(0.2, wc["interval"]))
+    for th in w.bg:
+        th.join(60 if args.once else 0.1)
     if w.stopped and not args.once:
         w.event("exit", msg=f"watch exits; {len(w.stopped)} job(s) stay paused: dingo-pack watch resume all")
     return EXIT_OK

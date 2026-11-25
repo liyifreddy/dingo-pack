@@ -277,6 +277,35 @@ Kernel-stuck (processes in state D): a process is reported only after it has sta
 (`blocked_net`) and in `watch status`, and alerted only after `stuck_net_secs` (default 600;
 `DINGO_WATCH_STUCK_NET_SECS`): a share that has not answered for ten minutes is hung.
 
+Evidence of a pile-up (`"watch": {"evidence": true}`, off by default because it runs a root
+command): once `evidence_min` (20) or more processes are in D besides the one longest in D, the watch
+reads as root, read-only, the kernel stack and wchan of that one, of up to three other D processes
+that are not `/proc` readers (`ps`, `pgrep`, …) and of the newest one in the queue, then writes `w`
+to `/proc/sysrq-trigger` (every blocked task's stack goes to the kernel log) and keeps the last
+`evidence_dmesg` (300) lines of `dmesg`, all under `<state>/evidence/<time>_<pid>/` with an
+`info.json`; files are fsynced. Once per pile-up (while that process is still in D, also across a
+watch restart). Root without a password: `wsl.exe -d <distro> -u root` under WSL, `sudo -n`
+elsewhere; without it the record says so and gives the command to run by hand. `who` shows
+`evidence kept: <path>` or `evidence not taken (…); by hand: …` for 12 h.
+
+Heavy I/O on a network / 9p mount (`"watch": {"mntio": true}`, on by default; report only): every
+`mntio_every` (10) s the watch reads `/proc/<pid>/io` (rchar + wchar: 9p traffic does not show in
+read_bytes / write_bytes; pipes are included) and the cwd of each process not in D. A process whose
+cwd is on such a mount and that moved more than `mntio_mb` (500) MB per minute over `mntio_window`
+(60) s, or holds `mntio_fds` (500) files open there, is listed in `who` ("heavy I/O on /mnt/g: pid
+· command · MB/min - copy the work to ~/ and run it there") and `status.json` (`mntio`); after
+`mntio_alert_after` (300) s an event `mnt-heavy-io`, at most every 30 min per process.
+
+Dropped drives (`"mounts": {"auto_remount": true}`, off by default): every `check_every` (30) s the
+watch probes the network / 9p mounts; one that is `gone` ("No such device": a Windows drive that
+dropped out under WSL) is remounted as root with the command `doctor` shows, then proved by a read
+within `verify_s` (5) s. A `hung` mount is never touched. At most `remount_max` (3) tries per mount
+within `remount_window` (600) s, recorded in `<state>/remount.json`; events `remounted` /
+`remount-failed` (with the command to run by hand). `who` says "MOUNT /mnt/g dropped out at …,
+remounted automatically at …". While the watch is not scanning, the guard does the same before
+restarting it. Cron has no `WSL_DISTRO_NAME`: the distro is remembered from the last interactive
+run, or set `"mounts": {"distro": "…"}`. `DINGO_AUTO_REMOUNT=0/1` overrides.
+
 Signal safety: a pause record keeps pid, start time and owner of every process in the tree
 (`members`). Before each SIGSTOP / SIGCONT / SIGKILL every member is checked again (same start
 time, same owner, not now an agent or protected command, not exited; with Python 3.9+ through a
