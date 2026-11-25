@@ -56,7 +56,7 @@ class Env:
                         DINGO_LEASE_POLL_S="0.2", DINGO_CPU_SLOTS="256",   # CPU slots tested on their own
                         DINGO_SCOPE_TAG=SCOPE)              # ghost scans only see this run's processes
 
-    def run(self, *args, env=None, timeout=60, **kw):
+    def run(self, *args, env=None, timeout=180, **kw):
         e = dict(self.env, **(env or {}))
         return subprocess.run([PY, self.tool, *args], env=e, capture_output=True, text=True,
                               timeout=timeout, **kw)
@@ -953,7 +953,7 @@ def t_ghosts(E):
         check("ghosts --reap: stops the ghosts, leaves the kept one and the live session's child",
               ghost.poll() is not None and loose2.poll() is not None and kept.poll() is None
               and child_of_live.poll() is None and owner.poll() is None and outsider.poll() is None, r.stdout + r.stderr)
-        d = E.run("doctor", "--json", "--no-git", timeout=60)
+        d = E.run("doctor", "--json", "--no-git", timeout=180)
         try:
             gl = [x["level"] for x in json.loads(d.stdout)["checks"] if x["name"] == "ghosts"]
         except ValueError:
@@ -1331,7 +1331,7 @@ def t_cpu(E):
     with open(E.path("load"), "w") as f:
         f.write("40.0 30.0 20.0 3/900 1234\n")
     lenv = {"DINGO_FAKE_LOADAVG": E.path("load"), "DINGO_FAKE_NCPU": "8"}
-    d = E.run("doctor", "--json", "--no-git", env=lenv, timeout=60)
+    d = E.run("doctor", "--json", "--no-git", env=lenv, timeout=180)
     try:
         lv = [x for x in json.loads(d.stdout)["checks"] if x["name"] == "cpu"]
     except ValueError:
@@ -1992,7 +1992,7 @@ def t_claim_review(E):
     ps = [E.popen("claim", "add", "--file", h, "--who", f"P{i}-0101-x", "--task", f"t{i}", "--cards", "0",
                   "--until", f"柏林 {_bt(3600)}", env=idle) for i in range(6)]
     for p_ in ps:
-        p_.communicate(timeout=60)
+        p_.communicate(timeout=180)
     n = sum(1 for x in open(h) if x.strip())
     check("claim add: six adds for the same card at once -> exactly one line", n == 1, open(h).read())
 
@@ -2053,7 +2053,7 @@ def t_kernel_stuck(E):
           dt < 15 and st.get("blocked_total") == 1 and st.get("blocked_groups") == {"python3": 1},
           f"{dt:.1f}s, {st.get('blocked_total')}, {st.get('blocked_groups')}")
     t0 = time.time()
-    w = E.run("who", "--json", env=env, timeout=60)
+    w = E.run("who", "--json", env=env, timeout=180)
     dt = time.time() - t0
     check("who: still answers with a D process present", w.returncode == 0 and dt < 30,
           f"rc {w.returncode} in {dt:.1f}s {w.stderr[-200:]}")
@@ -2099,7 +2099,7 @@ def t_kernel_stuck(E):
     env2 = dict(env, DINGO_PROC_TIMEOUT="0.05")
     t0 = time.time()
     r = subprocess.run([PY, probe, E.tool, "901", "902"], env=dict(E.env, **env2),
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=180)
     dt = time.time() - t0
     parts = r.stdout.split()
     try:
@@ -2131,8 +2131,8 @@ def t_selflock_gate(E):
         lock = open(os.path.join(wd, "lock"), "a+")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            ok = E.run("who", "--gate", "--need", "1M", timeout=60)
-            lines = E.run("watch", "status", timeout=60)
+            ok = E.run("who", "--gate", "--need", "1M", timeout=180)
+            lines = E.run("watch", "status", timeout=180)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             lock.close()
@@ -2145,7 +2145,7 @@ def t_selflock_gate(E):
         lock = open(os.path.join(wd, "lock"), "a+")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            wait = E.run("who", "--gate", "--need", "1M", timeout=60)
+            wait = E.run("who", "--gate", "--need", "1M", timeout=180)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             lock.close()
@@ -2169,7 +2169,7 @@ def t_watch_guard(E):
                 "ld = SourceFileLoader('dp', sys.argv[1]); spec = importlib.util.spec_from_loader('dp', ld)\n"
                 "m = importlib.util.module_from_spec(spec); ld.exec_module(m)\n"
                 "print(m.guard_decision(None, 0, 2), m.guard_decision(1, 30, 2), m.guard_decision(1, 300, 2))\n")
-    r0 = subprocess.run([PY, probe, E.tool], env=E.env, capture_output=True, text=True, timeout=60)
+    r0 = subprocess.run([PY, probe, E.tool], env=E.env, capture_output=True, text=True, timeout=180)
     check("guard: decision - no watch -> restart, fresh -> ok, stale -> restart",
           r0.stdout.split() == ["restart", "ok", "restart"], r0.stdout + r0.stderr[-200:])
     r = E.run("watch", "guard", "--once", "--every", "5", timeout=90)
@@ -2188,7 +2188,7 @@ def t_watch_guard(E):
 
     # P1-1: a watch that holds the lock but stopped scanning must really be replaced, not
     # "restarted" into an immediate "already running".
-    E.run("watch", "--daemon", timeout=60)
+    E.run("watch", "--daemon", timeout=180)
     time.sleep(1.5)
     pid, _ = E.run("watch", "status", "--json", timeout=30).stdout, None
     try:
@@ -2248,7 +2248,7 @@ def t_watch_guard(E):
     try:
         with open(E.path("state", "watch", "status.json"), "w") as f:
             json.dump({"t": time.time() - 900, "pid": fake.pid, "interval": 2, "level": "ok"}, f)
-        r3 = E.run("watch", "guard", "--once", "--every", "5", timeout=60)
+        r3 = E.run("watch", "guard", "--once", "--every", "5", timeout=180)
         g3 = {}
         try:
             with open(E.path("state", "watch", "guard.json")) as f:
@@ -2285,7 +2285,7 @@ def t_watch_guard(E):
                 time.sleep(0.1)
             with open(E.path("state", "watch", "status.json"), "w") as f:
                 json.dump({"t": time.time() - 900, "pid": spoof.pid, "interval": 2, "level": "ok"}, f)
-            r4 = E.run("watch", "guard", "--once", "--every", "5", timeout=60)
+            r4 = E.run("watch", "guard", "--once", "--every", "5", timeout=180)
             g4 = {}
             try:
                 with open(E.path("state", "watch", "guard.json")) as f:
@@ -2364,7 +2364,7 @@ def t_cleanup_race(E):
                 "builtins.open = real_open\n"
                 "print('kills', kills)\n")
     watch_src = os.path.join(HERE, "selftest_watch.py")
-    r = subprocess.run([PY, probe, watch_src], env=E.env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([PY, probe, watch_src], env=E.env, capture_output=True, text=True, timeout=180)
     check("cleanup: one pid's late environ never lands in the next pid's box - only the fast tagged "
           "pid is signalled, the two slow/other ones are never",
           r.returncode == 0 and "[300]" in r.stdout, (r.stdout.strip(), r.stderr[-300:]))
@@ -2644,7 +2644,7 @@ def t_stall_last_line(E):
                 "                           'zh': [zh_ok, zh_words, zh_stalled]},\n"
                 "                           ensure_ascii=False))\n")
     r = subprocess.run([PY, probe, E.tool, E.path("proj"),
-                        os.path.join(HERE, "examples", "status-words-zh.json")], env=E.env, capture_output=True, text=True, timeout=60)
+                        os.path.join(HERE, "examples", "status-words-zh.json")], env=E.env, capture_output=True, text=True, timeout=180)
     try:
         res = json.loads(r.stdout.split("RESULT", 1)[1])
     except (IndexError, ValueError):
@@ -2767,7 +2767,7 @@ def t_watch_respawn(E):
           len(loops) == 1 and rc == 1 and rs.get("state") == "crash-loop"
           and E.run("watch", "status", "--json", timeout=30).stdout.count('"running": false') == 1,
           (rc, loops, rs.get("state")))
-    g = E.run("watch", "guard", "--once", "--every", "5", timeout=60)
+    g = E.run("watch", "guard", "--once", "--every", "5", timeout=180)
     gj = _read_json(E.path("state", "watch", "guard.json"))
     st = E.run("watch", "status", timeout=30).stdout
     check("watch respawn: the guard does not restart a watch in a crash loop and says why",
@@ -2777,7 +2777,7 @@ def t_watch_respawn(E):
     check("watch respawn: a crash-loop mark from before the last boot no longer counts",
           "watch: not running - start it" in st and "watch: not running - it died" not in st, st[:300])
     # started by hand: the crash-loop mark is cleared; a clean stop ends the supervisor too
-    E.run("watch", "--daemon", timeout=60)
+    E.run("watch", "--daemon", timeout=180)
     wpid = _watch_pid(E, not_pid=pids[-1] if pids else None)
     rs = _wait_for(lambda: (lambda d: d if d.get("state") == "running" else None)(
         _read_json(E.path("state", "watch", "respawn.json"))))
@@ -2823,14 +2823,14 @@ def t_watch_odd_errors(E):
     probe = E.path("odd_probe.py")
     with open(probe, "w") as f:
         f.write(ODD_PROBE)
-    r = subprocess.run([PY, probe, E.tool, "type"], env=E.env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([PY, probe, E.tool, "type"], env=E.env, capture_output=True, text=True, timeout=180)
     ev = [e for e in _read_jsonl(E.path("state", "watch", "events.jsonl")) if e.get("kind") == "odd-errors"]
     check("watch odd errors: 2 TypeErrors in a minute -> exit 70 with an odd-errors event, not 5 more scans",
           r.returncode == 70 and r.stderr.count("scan failed") == 2 and len(ev) == 1, (r.returncode, r.stderr[-300:], ev))
-    r = subprocess.run([PY, probe, E.tool, "runtime"], env=E.env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([PY, probe, E.tool, "runtime"], env=E.env, capture_output=True, text=True, timeout=180)
     check("watch odd errors: other exceptions are only logged; the watch keeps scanning",
           r.returncode == 0 and r.stderr.count("scan failed") == 5, (r.returncode, r.stderr[-300:]))
-    r = subprocess.run([PY, probe, E.tool, "stall"], env=E.env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([PY, probe, E.tool, "stall"], env=E.env, capture_output=True, text=True, timeout=180)
     check("watch odd errors: a KeyError in the status-line check every scan is logged, not counted; memory scans go on",
           r.returncode == 0 and r.stderr.count("status-line check failed") == 5 and "scan failed" not in r.stderr,
           (r.returncode, r.stderr[-300:]))
@@ -2863,13 +2863,13 @@ def t_stuck_heavy(E):
         mk(1000 + i, "ps", "D", 900)
     env = {"DINGO_FAKE_PROC": root, "DINGO_SCOPE_TAG": ""}
     stf = E.path("state", "watch", "status.json")
-    E.run("watch", "--once", env=env, timeout=60)
+    E.run("watch", "--once", env=env, timeout=180)
     st = _read_json(stf)
     rows = st.get("blocked") or []
     check("watch stuck heavy: 30 D under the default threshold - details read as before",
           not st.get("stuck_heavy") and rows and all(b.get("syscall") == "7 0x3 0x0" for b in rows), str(rows[:1]))
     heavy = dict(env, DINGO_WATCH_STUCK_HEAVY="10", DINGO_WATCH_STUCK_SCAN_MAX="8")
-    E.run("watch", "--once", env=heavy, timeout=60)
+    E.run("watch", "--once", env=heavy, timeout=180)
     st = _read_json(stf)
     rows = st.get("blocked") or []
     check("watch stuck heavy: over the threshold - stat only, no syscall / wchan / fds read",
@@ -2877,7 +2877,7 @@ def t_stuck_heavy(E):
           and all(not b.get("syscall") and not b.get("wchan") and not b.get("fds") for b in rows), str(rows[:1]))
     check("watch stuck heavy: ancestor walk capped at 8 per scan, 22 left for the next scans",
           st.get("stuck_pending") == 22, st.get("stuck_pending"))
-    E.run("watch", "--scans", "4", "--interval", "0.05", env=heavy, timeout=60)
+    E.run("watch", "--scans", "4", "--interval", "0.05", env=heavy, timeout=180)
     st = _read_json(stf)
     check("watch stuck heavy: the rest are walked in later scans (4 scans x 8 >= 30 -> none pending)",
           st.get("stuck_pending") == 0 and st.get("blocked_total") == 30, st.get("stuck_pending"))
@@ -2908,11 +2908,25 @@ TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_
 TESTS += [t_guard_stale_text, t_stall_last_line]
 TESTS += [t_watch_faulthandler, t_watch_respawn, t_watch_odd_errors, t_stuck_heavy, t_guard_exit_note]
 
+# Two tiers (开-094, 11-25: the whole suite once started ~22 000 processes in a minute on a WSL whose
+# kernel already had 270 in D, the minute before it went down). The quick tier (the default, what
+# `wombat-gate integrate --check` runs) keeps the tests that start at most ~60 processes each, ~550 in
+# all, measured one by one with /proc/loadavg's last pid; --full adds the rest (guard --install, stow,
+# roster, board, ghosts, slot / queue concurrency: ~12 000). Run --full under `dingo-pack run --heavy`
+# and only with no process in D.
+QUICK = {"t_claims", "t_claim_freeform", "t_claim_review", "t_probe_readonly", "t_turnover",
+         "t_grandchild", "t_hint", "t_exitcodes", "t_fits", "t_memory_liar", "t_kernel_stuck",
+         "t_cleanup_race", "t_read_cache", "t_selflock_gate", "t_local_state", "t_stuck_threshold",
+         "t_hint_readonly", "t_guard_stale_text", "t_stall_last_line", "t_watch_faulthandler",
+         "t_watch_odd_errors"}
 
-def run_all(base, tool, only=None):
+
+def run_all(base, tool, only=None, full=True):
     del RESULTS[:]
     for t in TESTS:
         if only and t.__name__ not in only:
+            continue
+        if not only and not full and t.__name__ not in QUICK:
             continue
         print(f"[{t.__name__}]", flush=True)
         E = Env(base, tool)
@@ -3112,11 +3126,15 @@ def main():
     ap.add_argument("--tool", default=TOOL)
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("--only", nargs="*")
+    ap.add_argument("--full", action="store_true",
+                    help="every test (~12 000 processes); default: the quick tier (~550)")
     a = ap.parse_args()
     os.makedirs(a.base, exist_ok=True)
     if a.mutants:
         sys.exit(0 if run_mutants(a.base, a.tool) else 1)
-    sys.exit(0 if run_all(a.base, a.tool, a.only) else 1)
+    full = a.full or os.environ.get("DINGO_SELFTEST_FULL") == "1"
+    print(f"tier: {'full' if full else 'quick (--full for every test)'}", flush=True)
+    sys.exit(0 if run_all(a.base, a.tool, a.only, full=full) else 1)
 
 
 if __name__ == "__main__":

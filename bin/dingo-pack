@@ -2851,6 +2851,17 @@ def claude_hooks_on():
         if up == d:
             break
         d = up
+    # hooks put by hand into a project's .claude/settings*.json count too, wherever doctor is run from:
+    # the projects Claude Code knows are listed in ~/.claude.json (or <CLAUDE_CONFIG_DIR>/.claude.json)
+    for cj in (os.path.join(ch, ".claude.json"), os.path.join(os.path.dirname(ch.rstrip("/")), ".claude.json")):
+        try:
+            projs = list((json.load(open(cj, encoding="utf-8")).get("projects") or {}))[:50]
+        except (OSError, ValueError, AttributeError):
+            continue
+        for pr in projs:
+            if isinstance(pr, str) and pr.startswith("/"):
+                files += [os.path.join(pr, ".claude", "settings.json"), os.path.join(pr, ".claude", "settings.local.json")]
+        break
     for f in files:
         try:
             if "dingo-pack" in open(f, encoding="utf-8", errors="replace").read():
@@ -5066,6 +5077,7 @@ def watch_config(cfg=None, total=None):
     for k in ("warn", "stop", "kill", "interval", "min_target", "grow_warn", "grow_window", "unowned", "resume_hold",
               "stall_h", "stall_every", "stuck_secs", "stuck_net_secs", "stuck_heavy", "stuck_scan_max", "stuck_probe_max", "slow_interval", "crash_max", "crash_window",
               "respawn_delay", "odd_max", "odd_window", "evidence", "evidence_min", "evidence_dmesg",
+              "evidence_single_wait_secs", "evidence_single_every",
               "mntio", "mntio_mb", "mntio_window", "mntio_every", "mntio_fds", "mntio_alert_after"):
         e = os.environ.get("DINGO_WATCH_" + k.upper())
         if e:
@@ -5132,6 +5144,12 @@ def watch_config(cfg=None, total=None):
         "evidence": as_bool(w.get("evidence", False)),
         "evidence_min": int(float(w.get("evidence_min", 20))),
         "evidence_dmesg": int(float(w.get("evidence_dmesg", 300))),
+        # one process alone waiting for a memory write lock (wchan rwsem_down_write_slowpath, e.g. brk /
+        # mmap) for this many seconds: take the same evidence even with nobody queued behind it, at most
+        # once per evidence_single_every s. The lone waits are where the lock holder can still be seen
+        # (11-25: test processes waited 30 s+ in brk with an idle machine). 0 = off.
+        "evidence_single_wait_secs": float(w.get("evidence_single_wait_secs", 0)),
+        "evidence_single_every": float(w.get("evidence_single_every", 1800)),
         # heavy read/write on a network / 9p mount (a Windows drive under WSL): every mntio_every s read
         # /proc/<pid>/io and cwd of each process (never one in D); a process whose cwd is on such a mount
         # and that moved more than mntio_mb MB per minute over mntio_window s, or holds mntio_fds files
@@ -5382,6 +5400,13 @@ class Watcher:
         self.mntio_hist, self.mntio, self.mntio_t, self.mount_t = {}, [], 0.0, 0.0
         self.bg = []              # background evidence threads (joined by `watch --once`)
         self.evidence_last = read_json(os.path.join(evidence_dir(), "last.json"), {}) or {}
+        self.evidence_single_t = float((read_json(os.path.join(evidence_dir(), "single.json"), {}) or {}).get("t") or 0)
+        # "pid:start" -> t it was first seen in D, written by the last watch: a restarted watch keeps
+        # counting from there instead of from zero (it still marks them "at least")
+        self.d_since_old = {k: float(v) for k, v in
+                            ((read_json(os.path.join(watch_dir(), "dsince.json"), {}) or {}).items())
+                            if isinstance(v, (int, float))}
+        self.d_since_w = None
         old = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
         for r in old.get("stopped") or []:   # a restarted watch keeps track of what it paused
             if pid_alive(r.get("pid"), r.get("start")) and (proc_info(r["pid"]) or ("", ""))[1] == "T":
@@ -5484,15 +5509,30 @@ class Watcher:
         """Once per pile-up (keyed by its oldest D process, kept across watch restarts): when at least
         evidence_min processes wait behind it, take the root-only evidence in the background."""
         wc = self.wc
-        if not wc["evidence"] or len(stuck) - 1 < wc["evidence_min"]:
+        if not wc["evidence"] or not stuck:
             return None
+        single = None
+        if len(stuck) - 1 < wc["evidence_min"]:
+            sw = wc["evidence_single_wait_secs"]
+            lone = [b for b in stuck.values()
+                    if sw > 0 and "rwsem_down_write" in (b.get("wchan") or "") and b.get("secs", 0) >= sw]
+            last = self.evidence_single_t
+            if not lone or now() - last < wc["evidence_single_every"]:
+                return None
+            single = max(lone, key=lambda b: (b["secs"], -b["pid"]))
+            self.evidence_single_t = now()
+            try:
+                os.makedirs(evidence_dir(), exist_ok=True)
+                write_atomic(os.path.join(evidence_dir(), "single.json"), json.dumps({"t": self.evidence_single_t}))
+            except OSError:
+                pass
         # the root: the longest in D as this watch saw it (then the oldest process). Not simply the oldest
         # process - one started hours ago can have entered D a minute ago behind the real one.
-        root = min(stuck.values(), key=lambda b: (b["since"], b["start"], b["pid"]))
+        root = single or min(stuck.values(), key=lambda b: (b["since"], b["start"], b["pid"]))
         key = f"{root['pid']}:{root['start']}"
         # one pile-up = as long as the root of the last evidence is still in D (a restarted watch sees all
         # D at once and may pick another root: still the same pile-up)
-        if self.evidence_last.get("key") in {f"{b['pid']}:{b['start']}" for b in stuck.values()}:
+        if not single and self.evidence_last.get("key") in {f"{b['pid']}:{b['start']}" for b in stuck.values()}:
             return None
         others = [b for b in stuck.values() if b["pid"] != root["pid"]]
         # also the other non-reader processes in D (11-25: curl, python3 and pgrep among 270 ps): one of
@@ -5500,7 +5540,7 @@ class Watcher:
         cands = sorted((b for b in others if b["comm"] not in D_READERS), key=lambda b: (b["since"], b["start"], b["pid"]))[:3]
         queued = max(others, key=lambda b: (b["start"], b["pid"])) if others else None
         extra = [b["pid"] for b in cands] + ([queued["pid"]] if queued and queued not in cands else [])
-        info = {"key": key, "n_d": len(stuck), "groups": groups,
+        info = {"key": key, "n_d": len(stuck), "groups": groups, "kind": "single-wait" if single else "pile-up",
                 "starters": {k: {"n": v, "cmd": scmd.get(k, "")} for k, v in starters.items()},
                 "root_proc": {k: root.get(k) for k in ("pid", "comm", "chain", "syscall", "wchan", "secs", "age")},
                 "queued_proc": ({k: queued.get(k) for k in ("pid", "comm", "chain", "syscall", "wchan", "secs")}
@@ -5527,7 +5567,9 @@ class Watcher:
             except OSError:
                 pass
             self.event("kernel-stuck-evidence", pid=root["pid"], n=len(stuck), path=res.get("path"), ok=res.get("ok"),
-                       msg=(f"{len(stuck)} processes in D behind pid {root['pid']} ({root['comm']}): "
+                       evidence_kind="single-wait" if single else "pile-up",
+                       msg=((f"pid {root['pid']} ({root['comm']}) alone waits {root['secs']} s for a memory write lock: "
+                             if single else f"{len(stuck)} processes in D behind pid {root['pid']} ({root['comm']}): ")
                             + evidence_text(res)))
         th = threading.Thread(target=go, daemon=True)
         th.start()
@@ -5657,7 +5699,8 @@ class Watcher:
                 continue
             pending += wait
             stuck[pid] = {"pid": pid, "comm": p["comm"], "ppid": ppid, "rss": rss, "session": sess, "tag": tag,
-                          "pending": wait, "since": prev.get("since") or t, "start": p["start"],
+                          "pending": wait, "start": p["start"],
+                          "since": prev.get("since") or min(t, self.d_since_old.get(f"{pid}:{p['start']}", t)),
                           # already in D when this watch started: the real time in D is unknown (a restart
                           # once showed a 1.5 h one as "8 s"), so the seconds are a floor and the age is shown
                           "floor": prev.get("floor", t == self.first_scan),
@@ -5681,6 +5724,13 @@ class Watcher:
             b["kill_pending"] = None if heavy else kill_pending(pid)
             b["net"] = stuck_is_net(b["wchan"], wc["stuck_net_wchan"])
         self.blocked = stuck
+        ds = {f"{b['pid']}:{b['start']}": b["since"] for b in stuck.values()}
+        if ds != self.d_since_w:                 # plain file, rewritten only when the set changes
+            self.d_since_w = ds
+            try:
+                write_atomic(os.path.join(watch_dir(), "dsince.json"), json.dumps(ds))
+            except OSError:
+                pass
         groups, starters = {}, {}
         for b in stuck.values():
             groups[b["comm"]] = groups.get(b["comm"], 0) + 1

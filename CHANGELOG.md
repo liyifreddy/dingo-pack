@@ -22,6 +22,10 @@
 - **`who` names heavy I/O on a network / 9p mount** (`"watch": {"mntio": true}`, on): a process working on such a mount at more than 500 MB/min (rchar + wchar over 60 s), or with 500 files open there, is listed with "copy the work to ~/ and run it there"; after 5 min an event `mnt-heavy-io`. Report only. Self-test: `selftest_d093.py` (fake mounts, fake /proc, fake `wsl.exe`).
 - README quick start is three steps: install, `dingo-pack doctor` (do what it lists), use (English, Chinese, German).
 - Self-test: `t_setup_missing` (doctor with each kind of gap and with none; guard install / repeated install / uninstall / no crontab) and eight hook refusal-text cases.
+- **Evidence of a lone memory-lock wait** (`"watch": {"evidence_single_wait_secs": 60}`, 0 = off by default; needs `evidence`): one process alone in D on `rwsem_down_write_slowpath` for that long gets the same root-only evidence as a pile-up (stacks of every task in the lock path, to see who holds it), at most once per `evidence_single_every` (1800 s), also across watch restarts.
+- **A restarted watch keeps the time in D.** Each watch writes `watch/dsince.json` (pid:start -> first seen in D); the next one counts from there, so a process stuck long before the restart alarms at once instead of after another `stuck_secs`.
+- **`doctor` sees hooks set by hand in any known project.** Besides `~/.claude` and the directories above the current one, the `.claude/settings*.json` of the projects listed in `~/.claude.json` count; doctor run outside such a project no longer says "the dingo-pack hooks are not on".
+- Self-test in two tiers: `selftest_dingo_pack.py` runs the quick tier by default (21 tests, ~550 processes; what `integrate --check` runs), `--full` (or `DINGO_SELFTEST_FULL=1`) every test (~12 000 processes; under `dingo-pack run --heavy`, with nothing in D); per-call timeouts 60 -> 180 s. New `selftest_d094.py` (lone wait evidence, dsince across a restart, doctor with project hooks; ~400 processes).
 
 ## 0.5.6 · 2026-11-20
 

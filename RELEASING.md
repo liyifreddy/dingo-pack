@@ -42,7 +42,7 @@ venv. The old waiting run publishes 0.1.1, not 0.4.2.
 ## 本地检查 / Local checks
 
 ```sh
-python3 selftest_dingo_pack.py
+python3 selftest_dingo_pack.py --full   # every test; the default is the quick tier
 python3 selftest_release.py --large-csv
 uv build
 uvx twine check dist/*
