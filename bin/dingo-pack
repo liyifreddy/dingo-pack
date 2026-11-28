@@ -1240,6 +1240,9 @@ def cmd_who(args):
     cfg = config()
     for line in mount_alert_lines(info.get("mounts") or []) + remount_lines(info.get("mounts") or []):
         print(line)
+    pb = previous_boot_line()
+    if pb:
+        print(pb)
     total, avail = info["total"], info["avail"]
     table = proc_table()
     held = holders()
@@ -2361,6 +2364,95 @@ def mounts_config(cfg=None):
             "verify_s": float(m.get("verify_s", 5))}
 
 
+# ---------------------------------------------------------------- the whole machine going down
+def system_mount(paths=None):
+    """The mount point the Windows system lives on (the one wsl.exe runs from): the mount that holds a
+    PATH entry ending in /system32 (WSL puts it there), else mounts.system_mount, else the last one seen
+    (boot.json). None if not known. No drive letter is assumed."""
+    mps = sorted((mp for mp, _ in (paths if paths is not None else mounts())), key=len, reverse=True)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d.rstrip("/").lower().endswith("/system32"):
+            for mp in mps:
+                if d == mp or d.startswith(mp.rstrip("/") + "/"):
+                    return mp
+    m = (config().get("mounts") or {}).get("system_mount")
+    if m:
+        return m
+    return (read_json(boot_file(), {}) or {}).get("system_mount")
+
+
+def whole_machine_down(rows):
+    """True when this round looks like the machine shutting down / going to sleep rather than a drive
+    dropping out: the system mount does not answer, or (system mount unknown) every one of two or more
+    network / 9p mounts fails at once. An external drive alone dropping out is not this."""
+    rows = rows or []
+    bad = [r[0] for r in rows if r[2] != "ok"]
+    if not bad:
+        return False
+    sm = system_mount([(r[0], r[1]) for r in rows])
+    if sm and any(r[0] == sm for r in rows):
+        return sm in bad
+    return len(rows) >= 2 and len(bad) == len(rows)
+
+
+def boot_file():
+    return os.path.join(state_dir(), "boot.json")
+
+
+def boot_id():
+    try:
+        with open(os.environ.get("DINGO_FAKE_BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def boot_track(rows=None, note=None, t=None):
+    """Kept in boot.json each mount scan: this boot's id, when it started, the last scan and whether that
+    round had the whole machine down. The first scan of a new boot writes one 'previous-boot' event:
+    'previous boot from HH:MM, went down around HH:MM (last scan); ...'. Returns that event's msg or None."""
+    t = now() if t is None else t
+    bid = boot_id()
+    if not bid:
+        return None
+    try:
+        old = read_json(boot_file(), {}) or {}
+    except Exception:
+        old = {}
+    msg = None
+    if old.get("boot_id") and old["boot_id"] != bid:
+        down = old.get("last_round") == "all-down"
+        msg = (f"previous boot from {hhmm(old.get('since'))}, went down around {hhmm(old.get('last_scan'))} "
+               f"(last scan); " + ("every mount was down in the round before = looks like a shutdown / sleep, "
+                                   "not a dropped drive" if down else "the mounts answered until then"))
+        old = {"previous": {"since": old.get("since"), "last_scan": old.get("last_scan"),
+                            "shutdown": down, "msg": msg}, "system_mount": old.get("system_mount")}
+        if note:
+            note("previous-boot", shutdown=down, since=old["previous"]["since"],
+                 last_scan=old["previous"]["last_scan"], msg=msg)
+    rec = dict(old, boot_id=bid, since=old.get("since") if old.get("boot_id") == bid else boot_time(),
+               last_scan=t)
+    if rows is not None:
+        rec["last_round"] = "all-down" if whole_machine_down(rows) else (
+            "ok" if all(r[2] == "ok" for r in rows) else "partial")
+        sm = system_mount([(r[0], r[1]) for r in rows])
+        if sm:
+            rec["system_mount"] = sm
+    try:
+        write_atomic(boot_file(), json.dumps(rec, ensure_ascii=False))
+    except OSError:
+        pass
+    return msg
+
+
+def previous_boot_line(within=12 * 3600):
+    """'BOOT previous boot from .., went down around ..; .. looks like a shutdown' for who / doctor, or None."""
+    pv = (read_json(boot_file(), {}) or {}).get("previous") or {}
+    if not pv or now() - float(pv.get("last_scan") or 0) > within:
+        return None
+    return "BOOT " + (pv.get("msg") or "")
+
+
 def remount_inner(mp):
     """The root shell line that brings a dropped Windows drive back (see remount_cmd), or None."""
     src, opts = mount_options(mp)
@@ -2387,6 +2479,20 @@ def auto_remount(rows=None, cfg=None, dry=False, note=None):
     rows = probe_mounts() if rows is None else rows
     gone = [r for r in rows if r[2] == "gone"]
     if not gone:
+        return []
+    if whole_machine_down(rows):
+        # the machine is shutting down / going to sleep and WSL with it (11-26: C, F and G at once,
+        # "wsl.exe not found"): nothing to remount, nothing failed - one event per boot
+        try:
+            b = read_json(boot_file(), {}) or {}
+            if note and b.get("shutdown_noted") != boot_id():
+                note("shutdown-suspected", mounts=[r[0] for r in rows if r[2] != "ok"],
+                     msg="every mount is down at once (the system drive too): the machine is shutting down "
+                         "or going to sleep - not remounting")
+                b["shutdown_noted"] = boot_id()
+                write_atomic(boot_file(), json.dumps(b, ensure_ascii=False))
+        except OSError:
+            pass
         return []
     made = []
     try:
@@ -2456,6 +2562,8 @@ def remount_lines(rows, within=6 * 3600):
     for mp, r in sorted(rec.items()):
         if not isinstance(r, dict) or now() - float(r.get("t") or r.get("down_since") or 0) > within:
             continue
+        if (boot_time() or 0) > float(r.get("t") or r.get("down_since") or 0):
+            continue                      # from the previous boot (a shutdown is not a dropped drive)
         if r.get("state") == "ok" and states.get(mp, "ok") == "ok":
             out.append(f"MOUNT {mp} dropped out at {hhmm(r.get('down_since'))}, remounted automatically at "
                        f"{hhmm(r.get('t'))}")
@@ -2616,6 +2724,9 @@ def doctor_checks(args):
     rows = probe_mounts()
     if not rows:
         yield ("ok", "mounts", "no network / 9p mounts", "")
+    pb = previous_boot_line()
+    if pb:
+        yield ("info", "boot", pb[5:], "")
     for mp, fstype, state, detail in rows:
         if state == "ok":
             yield ("ok", "mounts", f"{mp} ({fstype}) answers", "")
@@ -5629,10 +5740,15 @@ class Watcher:
     def mount_scan(self, t):
         """Every mounts.check_every s, with mounts.auto_remount on: remount a dropped drive."""
         mc = mounts_config()
-        if not mc["auto_remount"] or t - self.mount_t < mc["every"]:
+        if t - self.mount_t < mc["every"]:
             return []
         self.mount_t = t
-        return auto_remount(probe_mounts(), dry=self.dry, note=self.event)
+        if not mc["auto_remount"]:
+            boot_track(None, note=self.event, t=t)     # no probing when off: only the boot record
+            return []
+        rows = probe_mounts()
+        boot_track(rows, note=self.event, t=t)
+        return auto_remount(rows, dry=self.dry, note=self.event)
 
     # -- one scan
     def step(self):

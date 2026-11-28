@@ -2379,6 +2379,14 @@ def t_dstate_probes(E):
           r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
 
 
+def t_shutdown_not_dropout(E):
+    """开-100: every mount down at once (the system mount too) is the machine going down, not a dropped
+    drive - no remount, no remount-failed; a new boot says how the last one ended."""
+    r = subprocess.run([PY, os.path.join(HERE, "selftest_d100.py"), E.tool], capture_output=True,
+                       text=True, timeout=180, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
+    check("shutdown vs dropped drive: selftest_d100.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
+
+
 def t_read_cache(E):
     """R2-P1-2: a timed-out read must never be dropped from the cache while its reader may still be
     blocked. At the cap, open nothing new and answer unknown instead of buying more readers."""
@@ -2902,7 +2910,7 @@ def t_guard_exit_note(E):
           len(ex) == 1 and ex[0].get("signal") == "SIGTERM" and "SIGTERM" in (gj.get("exited") or ""),
           (rc, ex, gj))
 
-TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_readonly, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_selflock_gate, t_watch_guard,
+TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_readonly, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]
