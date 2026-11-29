@@ -172,8 +172,29 @@ def scan_is_big(path, limit):
     return False
 
 
+REDIR_OP = re.compile(r"(?:&>>?|>>?&?|<<?<?|<&|<>|>\|)")
+
+
+def drop_redirs(w):
+    """The words of a simple command without its redirections: `2>/dev/null`, `>f`, `2>&1`, `&>f`,
+    `<f` come out of shlex as ("2", ">", "/dev/null") etc.; the fd number, the operator and its target
+    are a redirection, not path arguments of the command."""
+    out, i = [], 0
+    while i < len(w):
+        x = w[i]
+        if REDIR_OP.fullmatch(x) and i > 0:
+            if out and out[-1].isdigit() and len(out) > 1:
+                out.pop()                     # 2 > ... : the fd number
+            i += 2                            # the operator and its target
+            continue
+        out.append(x)
+        i += 1
+    return out
+
+
 def segment_io(w, mounts, cwd=None):
     """A bulk copy / archive / scan whose arguments touch a network or 9p mount."""
+    w = drop_redirs(w) if w else w
     if not w:
         return False
     cmd = os.path.basename(w[0])
@@ -636,6 +657,7 @@ def flatten(cmd, cwd, depth=0, known=None):
 
 def net_arg(w, mounts, cwd):
     """The first argument of `w` that lies on a network / 9p mount (as typed), or None."""
+    w = drop_redirs(w)
     args = tar_paths(w, cwd) if os.path.basename(w[0]) == "tar" else \
         (search_targets(w)[1] if os.path.basename(w[0]) in SEARCHERS else [a for a in w[1:] if not a.startswith("-")])
     for a in args:

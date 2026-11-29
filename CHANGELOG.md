@@ -28,6 +28,7 @@
 - **A restarted watch keeps the time in D.** Each watch writes `watch/dsince.json` (pid:start -> first seen in D); the next one counts from there, so a process stuck long before the restart alarms at once instead of after another `stuck_secs`.
 - **`doctor` sees hooks set by hand in any known project.** Besides `~/.claude` and the directories above the current one, the `.claude/settings*.json` of the projects listed in `~/.claude.json` count; doctor run outside such a project no longer says "the dingo-pack hooks are not on".
 - Self-test in two tiers: `selftest_dingo_pack.py` runs the quick tier by default (21 tests, ~550 processes; what `integrate --check` runs), `--full` (or `DINGO_SELFTEST_FULL=1`) every test (~12 000 processes; under `dingo-pack run --heavy`, with nothing in D); per-call timeouts 60 -> 180 s. New `selftest_d094.py` (lone wait evidence, dsince across a restart, doctor with project hooks; ~400 processes).
+- **The hook reads redirections as redirections.** `2>/dev/null`, `>f`, `2>&1`, `&>f`, `<f` (glued or spaced) are dropped before the path arguments are judged, so `du -sh ~/x 2>/dev/null` in a 9p cwd is no longer refused as a scan of `./2`; `/dev/null` is never a 9p target. Six new cases in `selftest_hook.py`.
 
 ## 0.5.6 · 2026-11-20
 

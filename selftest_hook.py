@@ -110,6 +110,13 @@ cases13 = [  # (command, expected with enforcement, cwd)
  (f"cp -a $DINGO_T_NETSRC {LOCAL}/b", "deny", LOCAL),                  # G5 from the environment (9p)
  (f"cp -a $NOT_SET_ANYWHERE {LOCAL}/b", "silent", NET),                # G6 unknown: not refused on the cwd alone
  ("cp -a $NOT_SET_ANYWHERE copy", "deny", NET),                        # G7 ... but a known 9p target still counts
+ # 0.5.7 (开-102): redirections are not path arguments; /dev/null is not on 9p
+ (f"du -sh {LOCAL}/a 2>/dev/null", "silent", NET),                     # H1 `2>/dev/null`: no path "2" in the 9p cwd
+ (f"cp -a {LOCAL}/a {LOCAL}/b >f 2>&1", "silent", NET),                # H2 `>f` / `2>&1`
+ (f"cp -a {LOCAL}/a {LOCAL}/b &>/dev/null", "silent", NET),            # H3 `&>`
+ (f"tar -cf {LOCAL}/x.tar -C {LOCAL} a <f", "silent", NET),            # H4 `<f`
+ (f"cp -a {LOCAL}/a {LOCAL}/b 2> /dev/null", "silent", NET),           # H5 spaced
+ ("du -sh big 2>/dev/null", "deny", NET),                              # H6 a real 9p scan with a redirect: still refused
 ]
 env13 = dict(os.environ, DINGO_T_SRC=os.path.join(LOCAL, "a"), DINGO_T_NETSRC=os.path.join(NET, "big"), DINGO_ENFORCE="1", DINGO_HOME=os.path.join(BASE, "dh"), DINGO_FAKE_MOUNTS=mounts)
 for cmd, want, cwd in cases13:
