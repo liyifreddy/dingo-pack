@@ -102,8 +102,16 @@ cases13 = [  # (command, expected with enforcement, cwd)
  (f"tar -cf {LOCAL}/x.tar -C {NET} big", "deny", LOCAL),               # F9 tar -C into the 9p disk: refused
  ("cat <<'EOF' | bash\npython3 train.py\nEOF", "deny", LOCAL),          # F10 heredoc | bash running heavy work (0.5.3)
  ("bash <<EOF\npytest -q\nEOF", "deny", LOCAL),                         # F11
+ # 0.5.7 (开-101): a variable path is judged by what it holds, not by the cwd
+ (f"C={LOCAL}/a; cp -a $C {LOCAL}/b", "silent", NET),                  # G1 assignment earlier on the line
+ (f"export C={LOCAL}/a && cp -a ${{C}} {LOCAL}/b", "silent", NET),     # G2 export, ${C}
+ (f"C={NET}/big; cp -a $C {LOCAL}/b", "deny", LOCAL),                  # G3 the variable holds a 9p tree: refused
+ (f"cp -a $DINGO_T_SRC {LOCAL}/b", "silent", NET),                     # G4 from the environment (local)
+ (f"cp -a $DINGO_T_NETSRC {LOCAL}/b", "deny", LOCAL),                  # G5 from the environment (9p)
+ (f"cp -a $NOT_SET_ANYWHERE {LOCAL}/b", "silent", NET),                # G6 unknown: not refused on the cwd alone
+ ("cp -a $NOT_SET_ANYWHERE copy", "deny", NET),                        # G7 ... but a known 9p target still counts
 ]
-env13 = dict(os.environ, DINGO_ENFORCE="1", DINGO_HOME=os.path.join(BASE, "dh"), DINGO_FAKE_MOUNTS=mounts)
+env13 = dict(os.environ, DINGO_T_SRC=os.path.join(LOCAL, "a"), DINGO_T_NETSRC=os.path.join(NET, "big"), DINGO_ENFORCE="1", DINGO_HOME=os.path.join(BASE, "dh"), DINGO_FAKE_MOUNTS=mounts)
 for cmd, want, cwd in cases13:
     r = subprocess.run([sys.executable, H], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
                        capture_output=True, text=True, env=env13, cwd=cwd)

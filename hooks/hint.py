@@ -75,6 +75,27 @@ def here():
         return "/"
 
 
+VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def expand(a, known):
+    """`$X` / `${X}` in a word filled in from an assignment earlier on the same line (`X=~/d; cp -a $X ..`,
+    `export X=..`), else from the environment; a name found in neither stays as typed (unsure)."""
+    if "$" not in a:
+        return a
+    def sub(m):
+        n = m.group(1) or m.group(2)
+        v = known.get(n, os.environ.get(n))
+        return m.group(0) if v is None else v
+    a = VAR_REF.sub(sub, a)
+    return os.path.expanduser(a) if a.startswith("~") else a
+
+
+def unsure(a):
+    """A path still holding an unexpanded variable / substitution: where it points is not known."""
+    return "$" in a or "`" in a
+
+
 def abspath(a, cwd):
     a = os.path.expanduser(a)
     return os.path.normpath(a if a.startswith("/") else os.path.join(cwd, a))
@@ -160,7 +181,7 @@ def segment_io(w, mounts, cwd=None):
     if not is_io:
         return False
     cwd = cwd or here()
-    on_net = lambda a: any((abspath(a, cwd).rstrip("/") + "/").startswith(m) for m in mounts)
+    on_net = lambda a: not unsure(a) and any((abspath(a, cwd).rstrip("/") + "/").startswith(m) for m in mounts)
     if cmd in SEARCHERS:
         rec, paths = search_targets(w)
         if not rec:
@@ -570,10 +591,11 @@ def unwrap(w):
     return [w]
 
 
-def flatten(cmd, cwd, depth=0):
+def flatten(cmd, cwd, depth=0, known=None):
     """Simple commands of `cmd` (wrappers opened up) and, for each, the directory it runs in: a
     `cd DIR` moves the following commands of the same list; a subshell `( ... )` does not leak its cd."""
     segs, cwds, stack, here = [], [], [], cwd
+    known = {} if known is None else known           # X=... set earlier on this line (shared with bash -c)
     parts = segments(cmd, with_ops=True)
     for k, (w, op) in enumerate(parts):
         # `echo 'python3 train.py' | bash`: the words echoed are the script the shell runs
@@ -586,7 +608,13 @@ def flatten(cmd, cwd, depth=0):
             cwds += dirs
         if w and w[0] == "(":
             w = w[1:]
-        s = strip_prefix(w)
+        bare = w[1:] if w and w[0] in ("export", "declare", "local", "readonly", "typeset") else w
+        if bare and all(ENV_ASSIGN.match(x) or x.startswith("-") for x in bare):
+            for x in bare:                            # `X=~/d` / `export X=~/d` alone: remember it
+                if ENV_ASSIGN.match(x):
+                    n, v = x.split("=", 1)
+                    known[n] = expand(v, known)
+        s = [expand(x, known) for x in strip_prefix(w)]
         if s and s[0] in ("cd", "pushd"):
             dest = [a for a in s[1:] if not a.startswith("-")]
             here = abspath(dest[0], here) if dest else os.path.expanduser("~")
@@ -611,6 +639,8 @@ def net_arg(w, mounts, cwd):
     args = tar_paths(w, cwd) if os.path.basename(w[0]) == "tar" else \
         (search_targets(w)[1] if os.path.basename(w[0]) in SEARCHERS else [a for a in w[1:] if not a.startswith("-")])
     for a in args:
+        if unsure(a):
+            continue
         if any((abspath(a, cwd).rstrip("/") + "/").startswith(m) for m in mounts):
             return a
     return None
