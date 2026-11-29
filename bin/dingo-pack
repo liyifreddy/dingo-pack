@@ -313,6 +313,8 @@ def proc_table():
 # smaps_rollup, status, fd targets) only with a deadline, and never for a process in state D.
 # DINGO_FAKE_PROC points the readers at a fake tree for the self-tests.
 PROC_ROOT = os.environ.get("DINGO_FAKE_PROC") or "/proc"
+# this file, resolved at import: the watch moves to / (chdir) and a relative __file__ would then miss
+SELF = os.path.abspath(__file__)
 PROC_READ_TIMEOUT = float(os.environ.get("DINGO_PROC_TIMEOUT", "0.3"))
 STUCK_STATES = ("D", "X")
 # kernel wait points of network file systems (9p = /mnt/* under WSL, NFS, CIFS / SMB, FUSE)
@@ -339,7 +341,27 @@ def proc_stat(pid):
 # Files under /proc/<pid> whose read walks the process's memory: they block until the kernel
 # lets go of a process in state D, and the reader enters D too. Never opened for such a process.
 PROC_MEM_FILES = ("cmdline", "environ", "smaps_rollup", "statm", "status")
-_READ_STUCK = {}        # (pid, file, start) that already timed out -> never retried (a new reader would hang too)
+# Files whose read is a ptrace "attach"-level check. Under Yama (ptrace_scope >= 1) a non-root reader of
+# a process that is not its child is refused - and on 6.x kernels the refusal is logged from a task_work
+# that reads the *target's* command line first: for a target in D the reader enters D too (11-29: a
+# watch thread stuck in __report_access -> get_cmdline). Never opened for a process in D in that case.
+PROC_ATTACH_FILES = ("syscall", "stack")
+_YAMA = []
+
+
+def attach_refused():
+    """True when attach-level /proc reads of other processes are refused to us (Yama scope >= 1, not root)."""
+    if not _YAMA:
+        try:
+            with open(os.path.join(PROC_ROOT, "sys", "kernel", "yama", "ptrace_scope")) as f:
+                scope = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            scope = 0
+        _YAMA.append(scope >= 1 and os.geteuid() != 0)
+    return _YAMA[0]
+
+
+_READ_STUCK = {}       # (pid, file, start) that already timed out -> never retried (a new reader would hang too)
 _READ_DEADLINE = [0.0]  # end of the current scan's optional-read budget (see read_budget)
 READ_STUCK_MAX = int(os.environ.get("DINGO_READ_STUCK_MAX", "512"))   # after this many stuck reads, stop opening more
 
@@ -379,6 +401,10 @@ def proc_read(pid, name, timeout=None, binary=False):
     process once. Therefore: never open a memory-walking file for a process we can see
     is in state D; never open one twice after a timeout; and stop trying when the scan budget is
     spent. Everything here degrades to "unknown", never to a hung caller."""
+    if name in PROC_ATTACH_FILES and attach_refused():
+        p = proc_stat(pid)
+        if not p or p["state"] in STUCK_STATES:
+            return None
     if name in PROC_MEM_FILES:
         p = proc_stat(pid)
         if p and p["state"] in STUCK_STATES:
@@ -1234,11 +1260,13 @@ def cmd_who(args):
     info = status_info(args)
     info["mounts"] = probe_mounts(float(os.environ.get("DINGO_PROBE_TIMEOUT_S", "2")))
     info["remounts"] = read_json(remount_file(), {}) or {}
+    info["stuck_watches"] = stuck_watches()
     if getattr(args, "json", False):
         print(json.dumps(info, ensure_ascii=False, default=str))
         return EXIT_OK
     cfg = config()
-    for line in mount_alert_lines(info.get("mounts") or []) + remount_lines(info.get("mounts") or []):
+    for line in stuck_watch_lines(info["stuck_watches"]) + mount_alert_lines(info.get("mounts") or []) \
+            + remount_lines(info.get("mounts") or []):
         print(line)
     pb = previous_boot_line()
     if pb:
@@ -5189,6 +5217,7 @@ def watch_config(cfg=None, total=None):
               "stall_h", "stall_every", "stuck_secs", "stuck_net_secs", "stuck_heavy", "stuck_scan_max", "stuck_probe_max", "slow_interval", "crash_max", "crash_window",
               "respawn_delay", "odd_max", "odd_window", "evidence", "evidence_min", "evidence_dmesg",
               "evidence_single_wait_secs", "evidence_single_every",
+              "alert_file", "steady_heap",
               "mntio", "mntio_mb", "mntio_window", "mntio_every", "mntio_fds", "mntio_alert_after"):
         e = os.environ.get("DINGO_WATCH_" + k.upper())
         if e:
@@ -5253,6 +5282,13 @@ def watch_config(cfg=None, total=None):
         # <state>/evidence/. Twice the pile-up's cause was a process waiting on its own memory lock and
         # nobody had root at hand to see why. Off unless asked for (it runs a root command).
         "evidence": as_bool(w.get("evidence", False)),
+        # one line per alert that must reach a person (a stuck watch replaced by the guard, a D pile-up):
+        # the file to point a notifier at. Empty = <watch dir>/alerts.log.
+        "alert_file": str(w.get("alert_file") or ""),
+        # the watch child runs with a steady glibc heap (no mmap / mremap for big blocks, no trimming):
+        # each of those takes the process's memory write lock, and three times a process stuck on its own
+        # memory lock was where a pile-up began (11-29: the watch kind, in mremap). Fewer, not none.
+        "steady_heap": as_bool(w.get("steady_heap", True)),
         "evidence_min": int(float(w.get("evidence_min", 20))),
         "evidence_dmesg": int(float(w.get("evidence_dmesg", 300))),
         # one process alone waiting for a memory write lock (wchan rwsem_down_write_slowpath, e.g. brk /
@@ -5682,6 +5718,10 @@ class Watcher:
                        msg=((f"pid {root['pid']} ({root['comm']}) alone waits {root['secs']} s for a memory write lock: "
                              if single else f"{len(stuck)} processes in D behind pid {root['pid']} ({root['comm']}): ")
                             + evidence_text(res)))
+            if not single:
+                # 11-29: the pile-up was in the events from 13:21, a person found it at 15:09 when ps hung
+                alert_line(f"D pile-up: {len(stuck)} processes in D behind pid {root['pid']} ({root['comm']}, wchan "
+                           f"{root.get('wchan') or '?'}); do not run ps / pgrep; {evidence_text(res)}")
         th = threading.Thread(target=go, daemon=True)
         th.start()
         self.bg.append(th)
@@ -6298,6 +6338,15 @@ def guard_restart(stale_pid, old_t, timeout=20.0):
     if spid:
         notes.append(f"stopped its respawn supervisor pid {spid}")
     holder = find_lock_holder(os.path.join(watch_dir(), "lock"))
+    hst = proc_stat(holder) if holder else None
+    if holder and hst and hst["state"] in STUCK_STATES:
+        # Stuck in the kernel: it cannot die and will never let go of the lock, and its command line
+        # cannot be read to identify it. The pid on record says whether it is our watch.
+        known = {int(x) for x in (stale_pid, rs.get("child")) if x}
+        if int(holder) not in known:
+            return False, (f"the watch lock is held by pid {holder} ({hst['comm']}), which is stuck in the kernel "
+                           f"(state D) and is not the watch on record; not touching it")
+        return guard_replace_stuck(int(holder), hst, old_t, timeout, notes)
     if holder:
         ok_id, shown = watch_identity(holder)
         if not ok_id:
@@ -6324,19 +6373,110 @@ def guard_restart(stale_pid, old_t, timeout=20.0):
     if pid:
         return False, (f"the watch lock is still held by pid {pid}, but /proc/locks does not name it; "
                        f"not touching it")
+    ok, detail, _ = guard_start_watch(old_t, timeout)
+    return ok, "; ".join(notes + [detail])
+
+
+def guard_start_watch(old_t, timeout):
+    """`watch --daemon` (new session, cwd /) and wait for a fresh scan: (ok, detail, new pid)."""
     try:
-        subprocess.run([sys.executable, os.path.abspath(__file__), "watch", "--daemon"],
-                       capture_output=True, text=True, timeout=30)
+        subprocess.run([sys.executable, SELF, "watch", "--daemon"],
+                       capture_output=True, text=True, timeout=30, cwd="/")
     except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f"could not start watch: {e}"
+        return False, f"could not start watch: {e}", None
     end = now() + timeout
     while now() < end:
         pid2, st2 = watch_running()
         if pid2 and float(st2.get("t") or 0) > float(old_t or 0):
-            notes.append(f"new watch pid {pid2} is scanning")
-            return True, "; ".join(notes)
+            return True, f"new watch pid {pid2} is scanning", pid2
         time.sleep(0.5)
-    return False, "; ".join(notes + [f"a watch was started but no fresh scan appeared within {timeout:.0f} s"])
+    return False, f"a watch was started but no fresh scan appeared within {timeout:.0f} s", None
+
+
+def stuck_watch_file():
+    return os.path.join(watch_dir(), "stuck.json")
+
+
+def alerts_file():
+    return (watch_config().get("alert_file") or "").strip() or os.path.join(watch_dir(), "alerts.log")
+
+
+def alert_line(msg):
+    """One line into the alert file (watch.alert_file, default <watch dir>/alerts.log): the place to
+    point a notifier at. An event in events.jsonl is a record; nobody reads it until something hangs."""
+    try:
+        with open(alerts_file(), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%m-%d %H:%M', time.localtime(now()))} {msg}\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        eprint(f"dingo-pack: could not write the alert file {alerts_file()}: {e}")
+
+
+def stuck_watch_lines(rows=None):
+    """who's first line(s): a watch the guard found stuck in the kernel and replaced."""
+    rows = stuck_watches() if rows is None else rows
+    return [f"WATCH STUCK IN THE KERNEL: pid {r['pid']} (wchan {r.get('wchan') or '?'}) since {hhmm(r.get('t'))}, "
+            + (f"started pid {r['new_pid']} in its place" if r.get("new_pid") else "no new watch came up")
+            + " - it leaves when the kernel lets go; do not run ps / pgrep (they queue behind it)"
+            + (f"; {r['evidence']}" if r.get("evidence") else "") for r in rows]
+
+
+def stuck_watches():
+    """Old watches on record (stuck.json) that are still the same process and still in D."""
+    out = []
+    for r in read_json(stuck_watch_file(), []) or []:
+        try:
+            p = proc_stat(int(r["pid"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if p and p["start"] == r.get("start") and p["state"] in STUCK_STATES:
+            out.append(r)
+    return out
+
+
+def guard_replace_stuck(holder, hst, old_t, timeout, notes):
+    """The watch itself is stuck in the kernel (11-21 / 11-24 / 11-29 kind: waiting on its own memory
+    lock). Do not wait for it: queue a SIGKILL (it leaves when the kernel lets go), move the lock file
+    aside (its flock stays on the old inode), start a new watch, record the old one, write one alert
+    line, then take the root-only evidence from here - the stuck watch cannot."""
+    wchan = (proc_read(holder, "wchan") or "").strip() or "?"   # wchan does not touch its memory
+    try:
+        os.kill(holder, signal.SIGKILL)
+        notes.append(f"queued SIGKILL for the stuck watch pid {holder}")
+    except OSError:
+        pass
+    lockp = os.path.join(watch_dir(), "lock")
+    moved = f"{lockp}.stuck-{holder}-{time.strftime('%m%d-%H%M', time.localtime(now()))}"
+    try:
+        os.replace(lockp, moved)
+    except OSError as e:
+        return False, "; ".join(notes + [f"watch pid {holder} is stuck in the kernel (wchan {wchan}) and its "
+                                         f"lock file could not be moved aside: {e}"])
+    rec = {"pid": holder, "start": hst["start"], "comm": hst["comm"], "wchan": wchan, "t": now(), "lock": moved}
+    ok, detail, new = guard_start_watch(old_t, timeout)
+    notes.append(detail)
+    rec["new_pid"] = new
+    old = [r for r in read_json(stuck_watch_file(), []) or []
+           if isinstance(r, dict) and int(r.get("pid") or 0) != holder]
+    old = [r for r in old if (proc_stat(int(r.get("pid") or 0)) or {}).get("start") == r.get("start")]
+    msg = (f"watch pid {holder} is stuck in the kernel (state D, wchan {wchan}); "
+           + (f"started pid {new} in its place" if new else "a new watch did not come up: " + detail)
+           + "; the old one leaves when the kernel lets go (only a WSL / machine restart if it never does)")
+    write_atomic(stuck_watch_file(), json.dumps(old + [rec], ensure_ascii=False))
+    alert_line(msg)
+    watch_note("watch-kernel-stuck", pid=holder, wchan=wchan, new_pid=new, msg=msg)
+    if watch_config()["evidence"]:
+        try:
+            ev = take_evidence(holder, [], {"kind": "watch-stuck", "root_proc": {"pid": holder, "comm": hst["comm"],
+                                                                                "wchan": wchan}},
+                               dmesg_n=watch_config()["evidence_dmesg"])
+            rec["evidence"] = evidence_text(ev)
+            write_atomic(stuck_watch_file(), json.dumps(old + [rec], ensure_ascii=False))
+            notes.append(rec["evidence"])
+        except Exception as e:                    # noqa: BLE001 - evidence is a side job, never the restart
+            notes.append(f"evidence failed: {e!r}"[:200])
+    return ok, "; ".join(notes)
 
 
 def guard_stale_text(g_age, every, pid, st):
@@ -6556,14 +6696,44 @@ def stop_supervisor():
     return int(spid)
 
 
+def chdir_root():
+    """cd / for a long-lived process, after pinning the relative paths it was given (env) to absolute."""
+    global PROC_ROOT
+    for k in ("DINGO_HOME", "DINGO_CONFIG", "DINGO_FAKE_PROC", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+        if os.environ.get(k):
+            os.environ[k] = os.path.abspath(os.environ[k])
+    PROC_ROOT = os.path.abspath(PROC_ROOT)
+    os.chdir("/")
+
+
+STEADY_HEAP = {"glibc.malloc.mmap_threshold": "33554432",    # 32 MiB, glibc's ceiling: big blocks stay in the heap
+               "glibc.malloc.trim_threshold": "268435456",   # never give the top back (no shrinking brk)
+               "glibc.malloc.top_pad": "67108864",           # grow brk 64 MiB at a time (untouched pages cost no RAM)
+               "glibc.malloc.arena_max": "1"}                # threads share the brk heap (no mmap'd arenas / mprotect)
+
+
+def steady_heap_env(env):
+    """env for a long-lived watch: glibc keeps one steady heap and Python allocates from it
+    (PYTHONMALLOC=malloc: its own 1 MiB arenas are mmap / munmap). Every mmap / munmap / mremap / brk takes
+    the process's memory write lock - where the watch kind of pile-up began (11-29, in mremap). Settings
+    already in env win."""
+    have = [x for x in (env.get("GLIBC_TUNABLES") or "").split(":") if x]
+    names = {x.split("=", 1)[0] for x in have}
+    add = [f"{k}={v}" for k, v in STEADY_HEAP.items() if k not in names]
+    out = dict(env, GLIBC_TUNABLES=":".join(have + add))
+    out.setdefault("PYTHONMALLOC", "malloc")
+    return out
+
+
 def watch_respawn(args):
     """`watch --respawn` (what `watch --daemon` starts): run the watch as a child and start it again
     when it dies, saying how it died; crash_max deaths within crash_window s is a crash loop - write
     a crash-loop event and stop. The guard covers what this cannot see: a watch that hangs without
     dying (it stops it, and this supervisor with it), or this supervisor itself gone."""
+    chdir_root()                  # never hold a temporary or network directory open for days
     wc = watch_config()
     fault = watch_fault_log("watch respawn")   # noqa: F841 - kept open for faulthandler
-    child = [sys.executable, os.path.abspath(__file__), "watch"] + (["--dry-run"] if args.dry_run else []) + \
+    child = [sys.executable, SELF, "watch"] + (["--dry-run"] if args.dry_run else []) + \
             (["--interval", str(args.interval)] if args.interval else [])
     st = {"stop": None, "p": None, "crashes": []}
 
@@ -6600,7 +6770,9 @@ def watch_respawn(args):
             save("stopped", detail=f"another watch (pid {other}) holds the lock")
             eprint(f"dingo-pack watch --respawn: another watch (pid {other}) is running; nothing to supervise")
             return EXIT_OK
-        p = st["p"] = subprocess.Popen(child, stdin=subprocess.DEVNULL, env=dict(os.environ, DINGO_WATCH_CHILD="1"))
+        env = dict(os.environ, DINGO_WATCH_CHILD="1")
+        p = st["p"] = subprocess.Popen(child, stdin=subprocess.DEVNULL, cwd="/",
+                                       env=steady_heap_env(env) if wc["steady_heap"] else env)
         save("running", child=p.pid)
         rc = p.wait()
         if st["stop"]:
@@ -6803,14 +6975,18 @@ def cmd_watch(args):
         return watch_respawn(args)
     if args.daemon:
         # the watch runs under `watch --respawn`, which restarts it when it dies (see watch_respawn)
-        exe = [sys.executable, os.path.abspath(__file__), "watch", "--respawn"] + (["--dry-run"] if args.dry_run else []) + \
+        exe = [sys.executable, SELF, "watch", "--respawn"] + (["--dry-run"] if args.dry_run else []) + \
               (["--interval", str(args.interval)] if args.interval else [])
         logf = open(os.path.join(wd, "watch.out"), "a")
         p = subprocess.Popen(exe, stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
-                             env=dict(os.environ, DINGO_WATCH_CHILD="1"))
+                             cwd="/", env=dict(os.environ, DINGO_WATCH_CHILD="1"))
         time.sleep(0.5)
         print(f"watch started in the background (pid {p.pid}); log {os.path.join(wd, 'watch.out')}; stop: dingo-pack watch stop")
         return EXIT_OK
+    if not args.once:
+        # 11-29: a watch started from a test's temporary directory kept it open (deleted) for hours; a
+        # long-lived process holds no directory but /
+        chdir_root()
     lock = open(os.path.join(wd, "lock"), "a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

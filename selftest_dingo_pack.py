@@ -2194,10 +2194,14 @@ def t_watch_guard(E):
     try:
         st = json.loads(pid)
         wpid = int(st["pid"])
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, TypeError):
         wpid = 0
-    os.kill(wpid, signal.SIGSTOP)                 # hung: alive, holds the lock, no new scans
     try:
+        # inside the try: when this raised (pid already gone) the finally never ran and the sandbox watch
+        # stayed behind for hours, scanning the real /proc from a deleted directory (11-29)
+        if wpid <= 0:
+            raise RuntimeError("no watch pid in status")
+        os.kill(wpid, signal.SIGSTOP)             # hung: alive, holds the lock, no new scans
         stf = E.path("state", "watch", "status.json")
         with open(stf) as f:
             doc = json.load(f)
@@ -2230,11 +2234,14 @@ def t_watch_guard(E):
         check("guard: a stuck watch is also an alert in the watch's event stream (watch-stuck, with its pid)",
               any(e.get("kind") == "watch-stuck" and e.get("pid") == wpid for e in evs),
               [e.get("kind") for e in evs][-5:])
+    except (OSError, RuntimeError) as e:
+        check("guard: the stale-watch case could be set up", False, repr(e))
     finally:
-        try:
-            os.kill(wpid, signal.SIGKILL)
-        except OSError:
-            pass
+        if wpid > 0:
+            try:
+                os.kill(wpid, signal.SIGKILL)
+            except OSError:
+                pass
         E.run("watch", "stop", timeout=30)
     # a lock held by something that is not our watch: refuse, do not pretend
     for _ in range(40):                       # let the previous watch really exit first
