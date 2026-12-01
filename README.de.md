@@ -91,12 +91,14 @@ sind es nicht (dispatch ist Aufgabe von shepherd-dispatch). Siehe [CHANGELOG](CH
 
 ## Plattformen und Agenten
 
-| Plattform | Unterstützungsgrenze | Für diesen Kandidaten getestet |
-|---|---|---|
-| Linux | POSIX-CLI und `/proc`-Überwachung | WSL-Linux-Kernel getestet; separater nativer Linux-Host nicht getestet |
-| WSL2 | Python und die CLI innerhalb von WSL ausführen; Zustand auf der Linux-Platte | Getestet: komplette Suite, begrenztes CSV und Installations-Smoke-Test |
-| macOS | POSIX-CLI, Fallbacks über `ps`/`vm_stat`; Linux-spezifische Probes können unbekannt sein | Nicht getestet; portabler CI-Job hinzugefügt, noch nicht gelaufen |
-| Natives Windows | Nicht unterstützt: benötigt `fcntl`, POSIX-Signale und Ressourcenlimits; nutze WSL2 | Mit nativem Windows-Python 3.14 getestet: verwertbare Meldung „nicht unterstützte Plattform“, Exit 2 |
+| Plattform | Claude Code | Codex | OpenCode |
+|---|---|---|---|
+| Linux | 🟡 Suite in der CI grün (Ubuntu, Python 3.8 / 3.12); `run` hängt nicht vom Agenten ab | 🟡 ebenso | 🟡 ebenso |
+| WSL2 | ✅ seit 2026-11 täglich im Einsatz (Plugin-Hooks, `run --heavy`) | ✅ 2026-11: Codex-Sitzungen ließen ihre Testsuiten über `run --heavy` laufen; ein Codex-Stop-Hook ruft `dingo-pack save` auf | ✅ 2026-11: OpenCode-Sitzungen liefen in `dingo-pack session`, schwere Arbeit über `run` |
+| macOS | 🟡 Suite in der CI grün (macOS, Python 3.12); kein echter Mac | 🟡 ebenso | 🟡 ebenso |
+| Natives Windows | ❌ benötigt `fcntl`, POSIX-Signale und Ressourcenlimits; getestet: klare Meldung, Exit 2 (natives Python 3.14 und CI-Job `windows-boundary`) | ❌ | ❌ |
+
+✅ getestet (Nachweis) · 🟡 abgeleitet (Begründung) · ❌ nicht unterstützt · ❔ nicht getestet. „CI“ bedeutet ein GitHub-Runner, kein echtes Gerät dieser Art.
 
 Alle drei Agenten können auf einem unterstützten Host dieselbe `run`-Queue nutzen. Für das Einpacken eines
 Shell-Befehls ist kein toolspezifischer Hook nötig. Die Konfigurationsbeispiele unten sind manuelle

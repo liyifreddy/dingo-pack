@@ -77,12 +77,14 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 
 ## 平台与 agent
 
-| 平台 | 支持范围 | 本候选实测 |
-|---|---|---|
-| Linux | POSIX CLI 与 `/proc` 监测 | 已测 WSL Linux 内核；独立原生 Linux 主机没测 |
-| WSL2 | Python 与 CLI 都在 WSL 内运行；状态放 Linux 盘 | 已测完整自测、限内存 CSV、安装冒烟 |
-| macOS | POSIX CLI；`ps`/`vm_stat` 退路；Linux 专属探针可能显示未知 | 没测；已加便携 CI，尚未运行 |
-| Windows 原生 | 当前依赖 `fcntl`、POSIX 信号与资源上限；请用 WSL2 | 已用 Windows 原生 Python 3.14 实测：清晰提示改用 WSL2，退出 2 |
+| 平台 | Claude Code | Codex | OpenCode |
+|---|---|---|---|
+| Linux | 🟡 CI（Ubuntu，Python 3.8 / 3.12）全套自测绿；`run` 不依赖 agent | 🟡 同左 | 🟡 同左 |
+| WSL2 | ✅ 2026-11 起天天用（plugin hooks、`run --heavy`） | ✅ 2026-11：Codex 会话用 `run --heavy` 跑整套测试；Codex 的 Stop hook 调 `dingo-pack save` | ✅ 2026-11：OpenCode 会话在 `dingo-pack session` 里起，重活走 `run` |
+| macOS | 🟡 CI（macOS，Python 3.12）全套自测绿；没在真 Mac 上测 | 🟡 同左 | 🟡 同左 |
+| Windows 原生 | ❌ 要 `fcntl`、POSIX 信号和资源上限；实测：清楚提示改用 WSL2，退出 2（原生 Python 3.14 和 CI `windows-boundary`） | ❌ | ❌ |
+
+✅ 实测（附证据）· 🟡 推断（附理由）· ❌ 不支持 · ❔ 没测。「CI」指 GitHub 托管的运行机，不是一台真的该平台机器。
 
 三种 agent 在支持的平台上可共用 `run` 队列，包一条 shell 命令不要求专有 hook。
 下面的配置是给 agent 的规矩，不是强制拦截器。

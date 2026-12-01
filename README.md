@@ -91,12 +91,14 @@ are not here (dispatch is shepherd-dispatch's job). See [CHANGELOG](CHANGELOG.md
 
 ## Platforms and agents
 
-| Platform | Support boundary | Tested for this candidate |
-|---|---|---|
-| Linux | POSIX CLI and `/proc` monitoring | WSL Linux kernel tested; separate native Linux host not tested |
-| WSL2 | Run Python and the CLI inside WSL; state on the Linux disk | Tested: full suite, bounded CSV and install smoke |
-| macOS | POSIX CLI, `ps`/`vm_stat` fallbacks; Linux-only probes may be unknown | Not tested; portable CI job added, not yet run |
-| Native Windows | Unsupported: requires `fcntl`, POSIX signals and resource limits; use WSL2 | Tested with native Windows Python 3.14: actionable unsupported-platform message, exit 2 |
+| Platform | Claude Code | Codex | OpenCode |
+|---|---|---|---|
+| Linux | 🟡 suite green on CI (Ubuntu, Python 3.8 / 3.12); `run` does not depend on the agent | 🟡 same | 🟡 same |
+| WSL2 | ✅ daily use since 2026-11 (plugin hooks, `run --heavy`) | ✅ 2026-11: Codex sessions ran their test suites through `run --heavy`; a Codex Stop hook calls `dingo-pack save` | ✅ 2026-11: OpenCode sessions started inside `dingo-pack session` and ran heavy work through `run` |
+| macOS | 🟡 suite green on CI (macOS, Python 3.12); no real Mac | 🟡 same | 🟡 same |
+| Windows (native) | ❌ needs `fcntl`, POSIX signals and resource limits; tested: clear message, exit 2 (native Python 3.14 and the CI `windows-boundary` job) | ❌ | ❌ |
+
+✅ tested (evidence) · 🟡 inferred (reason) · ❌ unsupported · ❔ not tested. “CI” means a GitHub-hosted runner, not a real machine of that kind.
 
 All three agents can use the same `run` queue on a supported host. No tool-specific
 hook is required to wrap a shell command. Configuration examples below are manual
