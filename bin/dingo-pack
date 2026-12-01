@@ -2611,21 +2611,42 @@ def evidence_dir():
 
 
 def evidence_inner(pids, dmesg_n):
-    """Root shell line, read-only: kernel stack + wchan of each pid, the stacks of all tasks in the
-    memory-lock / fault / 9p path, then sysrq-w where the kernel has it (every blocked task's stack into
+    """Root shell line, read-only: kernel stack + wchan of each pid, the root's status counters and the
+    stacks of all its threads, the stacks of all tasks in the memory-lock / fault / 9p / per-VMA-lock
+    path, which processes have a file of the root's /proc open, then sysrq-w where the kernel has it (every blocked task's stack into
     the kernel log - it writes only the log) and the tail of dmesg. Sections are marked."""
     pr = PROC_ROOT
     parts = []
     for p in pids:
         parts.append(f"echo '=== stack {p}'; timeout 5 cat {pr}/{int(p)}/stack 2>&1")
         parts.append(f"echo '=== wchan {p}'; timeout 5 cat {pr}/{int(p)}/wchan 2>&1; echo")
-    # every task whose kernel stack is in the memory-lock / fault / 9p path: the holder of the lock the
-    # root waits for is among them (reading `stack` takes no lock of the target's memory). WSL's kernel
-    # has no sysrq (CONFIG_MAGIC_SYSRQ off), so this is the part that names the holder there.
+    r = int(pids[0]) if pids else None
+    if r is not None:
+        # the root's own counters: thread count and context switches say whether a thread of its own
+        # can hold the lock (12-01: one thread, 2 voluntary switches - nothing of its own could).
+        # `status` takes no lock of its memory; `maps` / `smaps` / `map_files` / `cmdline` / `environ`
+        # do and would queue behind the writer, so none of them is ever read here.
+        parts.append(f"echo '=== status {r}'; timeout 5 grep -E '^(State|Threads|VmRSS|VmData|"
+                     f"voluntary_ctxt_switches|nonvoluntary_ctxt_switches):' {pr}/{r}/status 2>&1")
+        # every thread of the root, whatever its stack says (the keyword filter below can miss one)
+        parts.append(f"echo '=== threads {r}'; for t in {pr}/{r}/task/[0-9]*; do "
+                     f"echo \"--- $t $(cut -d')' -f2 $t/stat 2>/dev/null | cut -c2)\"; timeout 5 cat $t/stack 2>&1; done")
+    # every task whose kernel stack is in the memory-lock / fault / 9p / per-VMA-lock path: the holder
+    # of the lock the root waits for is among them if it is alive (reading `stack` takes no lock of the
+    # target's memory). WSL's kernel has no sysrq (CONFIG_MAGIC_SYSRQ off), so this is the part that
+    # names the holder there.
     parts.append(f"echo '=== tasks'; for t in {pr}/[0-9]*/task/[0-9]*; do s=$(cat $t/stack 2>/dev/null) || continue; "
-                 f"case \"$s\" in *rwsem*|*mmap*|*p9_*|*v9fs*|*fault*|*gup*|*remote_vm*|*brk*) "
+                 f"case \"$s\" in *rwsem*|*mmap*|*p9_*|*v9fs*|*fault*|*gup*|*remote_vm*|*brk*"
+                 f"|*vma*|*seq_read*|*show_map*|*d_alloc_parallel*) "
                  f"echo \"--- $t $(cat $t/comm 2>/dev/null) $(cut -d')' -f2 $t/stat 2>/dev/null | cut -c2)\"; "
                  f"echo \"$s\";; esac; done")
+    if r is not None:
+        # who has a file of the root's /proc open: a reader of its maps holds per-VMA read locks on
+        # 6.17+. environ / cmdline openers are the ps pile-up, counted, not listed. readlink of an fd
+        # takes no lock of the target's memory.
+        parts.append(f"echo '=== openers {r}'; n=0; for f in {pr}/[0-9]*/fd/*; do l=$(readlink $f 2>/dev/null) || continue; "
+                     f"case \"$l\" in */{r}/environ|*/{r}/cmdline) n=$((n+1));; */{r}/*) echo \"$f -> $l\";; esac; done; "
+                     f"echo \"environ/cmdline readers: $n\"")
     parts.append(f"if [ -e {pr}/sysrq-trigger ]; then echo w > {pr}/sysrq-trigger; sleep 1; fi")
     parts.append(f"echo '=== dmesg'; timeout 10 dmesg -T 2>&1 | tail -n {int(dmesg_n)}")
     return "; ".join(parts)
