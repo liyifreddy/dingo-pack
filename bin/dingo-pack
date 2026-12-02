@@ -1268,6 +1268,8 @@ def cmd_who(args):
     for line in stuck_watch_lines(info["stuck_watches"]) + mount_alert_lines(info.get("mounts") or []) \
             + remount_lines(info.get("mounts") or []):
         print(line)
+    for line in pileup_verdict_lines():
+        print(line)
     pb = previous_boot_line()
     if pb:
         print(pb)
@@ -2684,15 +2686,91 @@ def take_evidence(root, queued, info, dmesg_n=300, timeout=40.0):
     got_stack = any(f.startswith("stack_") for f in files)
     res = {"path": d, "ok": bool(ok and got_stack), "why": why or ("" if got_stack else "no stack in the output"),
            "manual": manual, "files": files, "t": now(), "root": int(root), "queued": pids[1:]}
+    if res["ok"]:
+        try:
+            res["verdict"], res["verdict_text"] = evidence_verdict(d, root)
+        except Exception as e:                           # noqa: BLE001 - a verdict never breaks the evidence
+            res["verdict"], res["verdict_text"] = "unsure", f"not sure whether anyone holds the lock ({e!r:.80})"
     write_atomic(os.path.join(d, "info.json"), json.dumps(dict(info, **res), ensure_ascii=False, default=str))
     return res
+
+
+# a stack that is waiting for a memory lock (a victim), not holding one
+_WAITING = ("rwsem_down", "__vma_start_write", "vma_start_write", "down_read", "down_write", "mmap_read_lock",
+            "mmap_write_lock")
+_FAULTING = ("filemap_fault", "do_user_addr_fault", "handle_mm_fault", "lock_vma_under_rcu", "p9_", "v9fs",
+             "__get_user_pages", "access_remote_vm", "show_map", "seq_read")
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _stack_blocks(text):
+    """'--- /proc/P/task/T ...' blocks -> [(header, stack text)]."""
+    out, head, buf = [], None, []
+    for line in (text or "").splitlines():
+        if line.startswith("--- "):
+            if head:
+                out.append((head, "\n".join(buf)))
+            head, buf = line[4:], []
+        elif head:
+            buf.append(line)
+    if head:
+        out.append((head, "\n".join(buf)))
+    return out
+
+
+def holder_text(pid):
+    """'pid 123 (git), state S, can be killed' - from `stat` only (it takes no lock of its memory)."""
+    p = proc_stat(pid)
+    if not p:
+        return f"pid {pid}, gone now"
+    comm, st = p["comm"], p["state"]
+    kill = "cannot be killed (it is in D itself)" if st in STUCK_STATES else "can be killed: kill " + str(pid)
+    return f"pid {pid} ({comm}), state {st}, {kill}"
+
+
+def evidence_verdict(d, root):
+    """From the kept evidence: ("none", text) - no live holder, only a WSL restart helps; ("holder", text)
+    - the holder's pid, command, state and whether it can be killed; ("unsure", text). Only these three."""
+    r = int(root)
+    status = _read_text(os.path.join(d, f"status_{r}.txt"))
+    threads = _read_text(os.path.join(d, f"threads_{r}.txt"))
+    openers = _read_text(os.path.join(d, f"openers_{r}.txt"))
+    if status is None or threads is None or openers is None:
+        return ("unsure", "not sure whether anyone holds the lock (evidence incomplete) - read the evidence")
+    holders = []
+    # a thread of the root itself in the fault path and not waiting: it holds the root's memory lock
+    for head, stk in _stack_blocks(threads):
+        m = re.search(r"/task/(\d+)", head)
+        if m and int(m.group(1)) != r and any(k in stk for k in _FAULTING) and not any(k in stk for k in _WAITING):
+            holders.append(int(m.group(1)))
+    # a process with the root's maps / smaps / mem open holds per-VMA read locks
+    for line in openers.splitlines():
+        m = re.match(r"\S*/(\d+)/fd/\d+ -> ", line)
+        if m and int(m.group(1)) != r:
+            holders.append(int(m.group(1)))
+    if holders:
+        seen = list(dict.fromkeys(holders))[:3]
+        return ("holder", "lock holder: " + "; ".join(holder_text(h) for h in seen))
+    n = re.search(r"^Threads:\s*(\d+)", status, re.M)
+    n = int(n.group(1)) if n else None
+    blocks = _stack_blocks(threads)
+    if n == 1 or (blocks and all(any(k in s for k in _WAITING) or not s.strip() for _, s in blocks)):
+        return ("none", "NO LOCK HOLDER: killing anything will not free it, restart WSL (wsl --shutdown)")
+    return ("unsure", "not sure whether anyone holds the lock - read the evidence")
 
 
 def evidence_text(ev):
     if not ev:
         return ""
     if ev.get("ok"):
-        return f"evidence kept: {ev.get('path')}"
+        return (f"{ev['verdict_text']}; " if ev.get("verdict_text") else "") + f"evidence kept: {ev.get('path')}"
     return f"evidence not taken ({ev.get('why') or '?'}); by hand: {ev.get('manual')}"
 
 
@@ -6432,6 +6510,19 @@ def alert_line(msg):
             os.fsync(f.fileno())
     except OSError as e:
         eprint(f"dingo-pack: could not write the alert file {alerts_file()}: {e}")
+
+
+def pileup_verdict_lines():
+    """who's first line: the verdict of the last kernel evidence while its root is still in D."""
+    ev = read_json(os.path.join(evidence_dir(), "last.json"), {}) or {}
+    if ev.get("state") != "done" or not ev.get("verdict_text") or not ev.get("root"):
+        return []
+    p = proc_stat(int(ev["root"]))
+    if not p or p["state"] not in STUCK_STATES:
+        return []
+    head = "RESTART WSL NEEDED" if ev.get("verdict") == "none" else "KERNEL STUCK"
+    return [f"{head}: pid {ev['root']} in D since {hhmm(ev.get('t'))} - {ev['verdict_text']}; "
+            f"do not run ps / pgrep; evidence {ev.get('path')}"]
 
 
 def stuck_watch_lines(rows=None):

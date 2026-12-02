@@ -2570,6 +2570,9 @@ def t_guard_stale_text(E):
         with open(os.path.join(wd, name), "w") as f:
             json.dump(obj, f)
 
+    # 开-110: a fixed boot time a month back, so the result does not depend on how long this machine has
+    # been up (within 15 min of a real boot the 40 h old guard read as "before this machine started")
+    E.env["DINGO_FAKE_BTIME"] = str(time.time() - 30 * 86400)
     put("guard.json", {"t": time.time() - 2400 * 60, "every": 120, "ok": True, "starts": 0, "pid": 999999})
 
     def status(watch_t):
@@ -2600,6 +2603,11 @@ def t_guard_stale_text(E):
     g = gline(E.run("watch", "status", timeout=30).stdout)      # nobody holds the lock: no watch
     check("guard STALE, no watch: the line says the watch is not running either",
           "STALE" in g and "watch itself" in g and "not running" in g, g)
+    E.env["DINGO_FAKE_BTIME"] = str(time.time() - 60)           # machine up 1 min: guard from the last boot
+    g = gline(E.run("watch", "status", timeout=30).stdout)
+    check("guard from before a fresh boot: says before this machine started, not STALE",
+          "before this machine started" in g and "STALE" not in g, g)
+    del E.env["DINGO_FAKE_BTIME"]
 
 
 def t_stall_last_line(E):
