@@ -79,7 +79,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 
 | 平台 | Claude Code | Codex | OpenCode |
 |---|---|---|---|
-| Linux | 🟡 CI（Ubuntu，Python 3.8 / 3.12）全套自测绿；`run` 不依赖 agent | 🟡 同左 | 🟡 同左 |
+| Linux | ✅ 原生 Ubuntu 24.04 主机实测（2026-12，Python 3.12）：`doctor`、`who`、`run --heavy`、`watch --daemon` 起停、`stuck` 都过；快档自测 60/63（3 条占卡过期测试默认主机时钟是柏林时间）；CI（Ubuntu，Python 3.8 / 3.12）绿；`run` 不依赖 agent | 🟡 同左 | 🟡 同左 |
 | WSL2 | ✅ 2026-11 起天天用（plugin hooks、`run --heavy`） | ✅ 2026-11：Codex 会话用 `run --heavy` 跑整套测试；Codex 的 Stop hook 调 `dingo-pack save` | ✅ 2026-11：OpenCode 会话在 `dingo-pack session` 里起，重活走 `run` |
 | macOS | 🟡 CI（macOS，Python 3.12）全套自测绿；没在真 Mac 上测 | 🟡 同左 | 🟡 同左 |
 | Windows 原生 | ❌ 要 `fcntl`、POSIX 信号和资源上限；实测：清楚提示改用 WSL2，退出 2（原生 Python 3.14 和 CI `windows-boundary`） | ❌ | ❌ |

@@ -93,7 +93,7 @@ are not here (dispatch is shepherd-dispatch's job). See [CHANGELOG](CHANGELOG.md
 
 | Platform | Claude Code | Codex | OpenCode |
 |---|---|---|---|
-| Linux | 🟡 suite green on CI (Ubuntu, Python 3.8 / 3.12); `run` does not depend on the agent | 🟡 same | 🟡 same |
+| Linux | ✅ native Ubuntu 24.04 host (2026-12, Python 3.12): `doctor`, `who`, `run --heavy`, `watch --daemon` start / stop, `stuck`; quick self-test 60/63 (3 claim-expiry tests assume the host clock is on Berlin time); CI (Ubuntu, Python 3.8 / 3.12) green; `run` does not depend on the agent | 🟡 same | 🟡 same |
 | WSL2 | ✅ daily use since 2026-11 (plugin hooks, `run --heavy`) | ✅ 2026-11: Codex sessions ran their test suites through `run --heavy`; a Codex Stop hook calls `dingo-pack save` | ✅ 2026-11: OpenCode sessions started inside `dingo-pack session` and ran heavy work through `run` |
 | macOS | 🟡 suite green on CI (macOS, Python 3.12); no real Mac | 🟡 same | 🟡 same |
 | Windows (native) | ❌ needs `fcntl`, POSIX signals and resource limits; tested: clear message, exit 2 (native Python 3.14 and the CI `windows-boundary` job) | ❌ | ❌ |
