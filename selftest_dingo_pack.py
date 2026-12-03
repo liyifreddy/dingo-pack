@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import re
 import os
 import shutil
 import signal
@@ -1353,11 +1354,10 @@ def t_cpu(E):
 
 def t_board(E):
     """board: expected-finish parsing, 'ask now' and 'may have stopped' flags, HTML."""
-    lt = time.localtime()
-    if not 2 <= lt.tm_hour <= 21:                    # the test uses now - 2 h .. now + 2 h, same day
+    if not 2 <= int(_bt(0)[:2]) <= 21:                    # the test uses now - 2 h .. now + 2 h, same day
         check("board: skipped near midnight (times would cross the day)", True)
         return
-    hm = lambda dt: time.strftime("%H:%M", time.localtime(time.time() + dt))
+    hm = lambda dt: _bt(dt)                          # a "柏林 HH:MM" is Berlin time on any machine
     cwd = E.path("proj")
     os.makedirs(os.path.join(cwd, "log"))
     ch = E.path("claude")
@@ -1369,9 +1369,9 @@ def t_board(E):
              "D-0101-meeting": f"状态：会在 {hm(-3600)} 开会，box3 空着",
              # dated: written yesterday evening, expected tomorrow morning (10-06 bug: the date was ignored)
              "F-0101-future": f"状态：【状态 柏林 {hm(2400)}】在跑",
-             "G-0101-boxtime": "状态：【状态 box " + time.strftime("%H:%M", time.localtime(time.time() + 6 * 3600)) + f"（＝柏林 {hm(0)}）】在跑",
-             "E-0101-dated": "状态行：" + time.strftime("%m-%d", time.localtime(time.time() - 86400)) + " 22:0x · 预计 柏林 "
-                             + time.strftime("%m-%d", time.localtime(time.time() + 86400)) + " 约 07:30 完"}
+             "G-0101-boxtime": "状态：【状态 box " + _bt(0, "Asia/Shanghai") + f"（＝柏林 {hm(0)}）】在跑",
+             "E-0101-dated": "状态行：" + _bt(-86400, date=True)[:5] + " 22:0x · 预计 柏林 "
+                             + _bt(86400, date=True)[:5] + " 约 07:30 完"}
     procs = []
     try:
         for k, (name, line) in enumerate(lines.items()):
@@ -1394,7 +1394,7 @@ def t_board(E):
         check("board: expected finish still ahead -> no flag", rows["B-0101-ontime"]["flags"] == [] and rows["B-0101-ontime"]["eta"],
               str(rows["B-0101-ontime"]))
         check("board: a session that said done is not chased", rows["C-0101-done"]["flags"] == [], str(rows["C-0101-done"]))
-        exp_t = time.mktime(time.strptime(time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400)) + " 07:30", "%Y-%m-%d %H:%M"))
+        exp_t = _berlin_epoch(86400, "07:30")
         check("board: dates in the status line are used (written yesterday, expected tomorrow)",
               rows["E-0101-dated"]["eta"] and abs(rows["E-0101-dated"]["eta"] - exp_t) < 60 and rows["E-0101-dated"]["flags"] == [],
               str(rows["E-0101-dated"]))
@@ -1514,6 +1514,19 @@ def _bt(dt_s, zone="Europe/Berlin", date=False):
     return d.strftime("%m-%d %H:%M" if date else "%H:%M")
 
 
+def _berlin_epoch(dt_s, hhmm):
+    """The epoch of Berlin's HH:MM on the Berlin day dt_s seconds from now."""
+    import datetime as dt
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Berlin")
+    except Exception:
+        return None
+    d = dt.datetime.fromtimestamp(time.time() + dt_s, tz)
+    h, m = hhmm.split(":")
+    return d.replace(hour=int(h), minute=int(m), second=0, microsecond=0).timestamp()
+
+
 def _fake_nvsmi(E, busy=None):
     """A fake nvidia-smi with 4 cards; `busy` = card index with a compute process."""
     p = E.path("nvsmi_%s" % busy)
@@ -1527,7 +1540,7 @@ def _fake_nvsmi(E, busy=None):
 
 def t_claims(E):
     f = E.path("CLAIM_box19.txt")
-    hm = lambda dt: time.strftime("%H:%M", time.localtime(time.time() + dt))
+    hm = lambda dt: _bt(dt)                          # a "柏林 HH:MM" is Berlin time on any machine
     with open(f, "w") as fh:
         fh.write(f"X-0101-ih · ih 达标批 · 0,1 · box 03:30（＝柏林 {hm(3600)}）\n")
         fh.write(f"W-0101-old · 旧任务 · 2 · 柏林 {hm(-3600)}\n")
@@ -1557,6 +1570,16 @@ def t_claims(E):
     text = open(f).read()
     check("claim add / remove: one line per job, removing only the named session's lines",
           "D-0101-dr · drawer · 3 · 预计完成 柏林" in text and "X-0101-ih" not in text and "W-0101-old" in text, text)
+    ep = re.search(r"epoch 预计=(\d+) 写于=(\d+)", text)
+    check("claim add: the line carries its absolute end / written instants (any machine's zone reads them the same)",
+          ep is not None and abs(int(ep.group(1)) - (time.time() + 7200)) < 120 and abs(int(ep.group(2)) - time.time()) < 120, text)
+    for zone in ("UTC", "Asia/Shanghai", "America/Los_Angeles"):
+        r = E.run("claim", "list", "--file", f, "--json", env=dict(idle, TZ=zone))
+        try:
+            u = {c["who"]: c["until_t"] for c in json.loads(r.stdout)["claims"]}.get("D-0101-dr")
+        except (ValueError, KeyError):
+            u = None
+        check(f"claim list under TZ={zone}: dingo's own line keeps its end", ep is not None and u == float(ep.group(1)), r.stdout[:300])
 
 
 def t_claim_freeform(E):
@@ -1604,7 +1627,7 @@ def t_claim_release(E):
     flag = E.path("C203", "ALL_DONE")
     os.makedirs(os.path.dirname(flag))
     idle = _fake_nvsmi(E)
-    hm = lambda dt: time.strftime("%H:%M", time.localtime(time.time() + dt))
+    hm = lambda dt: _bt(dt)                          # a "柏林 HH:MM" is Berlin time on any machine
     a = E.run("claim", "add", "--file", f, "--who", "C-0101-cb", "--task", "cb 体检", "--cards", "3",
               "--until", f"柏林 {hm(3 * 3600)}", "--done", flag, env=idle)
     b = E.run("claim", "check", "--file", f, "--who", "I-0101-sweep", "--cards", "3", env=idle)

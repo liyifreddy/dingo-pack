@@ -2862,6 +2862,12 @@ def doctor_checks(args):
         yield ("bad", "mounts", f"{mp} ({fstype}): {detail}"
                + (" - the drive dropped out under WSL" if state == "gone" else ""),
                (f"remount it: {cmd}" if cmd else "restart WSL (wsl --shutdown) to get it back"))
+    cf = os.environ.get("DINGO_CLAIM_FILE")
+    if cf and os.path.exists(cf):
+        old = [c["who"] for c in read_claims(cf) if c.get("legacy")]
+        if old:
+            yield ("info", "claims", f"{cf}: {len(old)} line(s) without dingo's absolute time and with an unlabelled HH:MM "
+                   f"({', '.join(old[:3])}): read in this machine's zone", "write '柏林 HH:MM' / 'box HH:MM', or re-add with `dingo-pack claim add`")
     total, avail = meminfo()
     reserve = reserve_bytes(cfg)
     if avail is None:
@@ -3303,26 +3309,43 @@ BERLIN_T = re.compile(r"[＝=]\s*柏林\s*(\d{1,2}):(\d{2}|\dx)")
 ANY_T = re.compile(r"(\d{1,2}):(\d{2}|\dx)")
 
 
-def _on(mon, day, hh, mm, ref):
-    """MM-DD HH:MM in ref's year (local time), or None."""
+def _wall(mon, day, hh, mm, ref, tz=None):
+    """A wall-clock time as an epoch: in tz (None = this machine's zone), on MM-DD of ref's year or on ref's day."""
+    import datetime as dt
     try:
-        mon, day, hh = int(mon), int(day), int(hh)
-        mm = int(mm[0]) * 10 if str(mm).endswith("x") else int(mm)
-        if not (1 <= mon <= 12 and 1 <= day <= 31 and hh <= 23 and mm <= 59):
+        hh = int(hh)
+        mm = int(mm[0]) * 10 if str(mm).endswith("x") else int(mm)        # "19:3x" = about 19:30
+        if hh > 23 or mm > 59:
             return None
-        return time.mktime((time.localtime(ref).tm_year, mon, day, hh, mm, 0, 0, 0, -1))
+        d = dt.datetime.fromtimestamp(ref, tz).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if mon:
+            mon, day = int(mon), int(day)
+            if not (1 <= mon <= 12 and 1 <= day <= 31):
+                return None
+            d = d.replace(month=mon, day=day)
+        return d.timestamp()
     except (ValueError, OverflowError):
         return None
 
 
-def _at(hh, mm, ref):
-    """Today's HH:MM (local time) relative to ref; None if not a valid time."""
-    hh = int(hh)
-    mm = int(mm[0]) * 10 if str(mm).endswith("x") else int(mm)        # "19:3x" = about 19:30
-    if hh > 23 or mm > 59:
-        return None
-    lt = time.localtime(ref)
-    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
+def _on(mon, day, hh, mm, ref, tz=None):
+    """MM-DD HH:MM in ref's year (in tz; None = local time), or None."""
+    return _wall(mon, day, hh, mm, ref, tz)
+
+
+def _at(hh, mm, ref, tz=None):
+    """Today's HH:MM (in tz; None = local time) relative to ref; None if not a valid time."""
+    return _wall(None, None, hh, mm, ref, tz)
+
+
+def _tz_at(line, pos):
+    """The zone a status-line time at pos is written in: a '柏林' / 'box' label just before it, else
+    Berlin when the line names Berlin anywhere (shepherd stamps '【状态 柏林 HH:MM】'), else this machine's zone."""
+    pre = line[max(0, pos - 10):pos]
+    for label in ("柏林", "box"):
+        if label in pre and pre.rfind(label) == max(pre.rfind("柏林"), pre.rfind("box")):
+            return _zone(label)
+    return _zone("柏林") if "柏林" in line else None
 
 
 def parse_status(line, written):
@@ -3334,11 +3357,11 @@ def parse_status(line, written):
     st = _stamp(line)
     if st:
         if st.group(1):                                     # "10-05 22:0x": the date says which day
-            t = _on(st.group(1), st.group(2), st.group(3), st.group(4), written)
+            t = _on(st.group(1), st.group(2), st.group(3), st.group(4), written, _tz_at(line, st.start(3)))
             if t is not None:
                 w = t
         else:
-            t = _at(st.group(3), st.group(4), written)
+            t = _at(st.group(3), st.group(4), written, _tz_at(line, st.start(3)))
             if t is not None:
                 w = t - 86400 if t > written + 600 else t   # a stamp later than we saw it: yesterday
     eta = None
@@ -3353,9 +3376,10 @@ def parse_status(line, written):
     if not hit:
         hit = ETA_BEFORE.search(line)
     if hit is not None and hit is dated:
-        eta = _on(dated.group(1), dated.group(2), dated.group(3), dated.group(4), w)
+        eta = _on(dated.group(1), dated.group(2), dated.group(3), dated.group(4), w, _tz_at(line, k.end() + dated.start(3)))
     elif hit:
-        eta = _at(hit.group(1), hit.group(2), w)
+        at = (k.end() + hit.start(1)) if hit.re is not ETA_BEFORE else hit.start(1)
+        eta = _at(hit.group(1), hit.group(2), w, _tz_at(line, at))
         if eta is not None and eta < w:
             eta += 86400                                   # earlier than when it was written: tomorrow
     return box, eta, w
@@ -3383,9 +3407,9 @@ def stamp_ahead(line, seen):
     if not st or not seen:
         return None
     if st.group(1):
-        t = _on(st.group(1), st.group(2), st.group(3), st.group(4), seen)
+        t = _on(st.group(1), st.group(2), st.group(3), st.group(4), seen, _tz_at(line, st.start(3)))
     else:
-        t = _at(st.group(3), st.group(4), seen)
+        t = _at(st.group(3), st.group(4), seen, _tz_at(line, st.start(3)))
         if t is not None and t - seen > 6 * 3600:
             return None                                     # yesterday's stamp, not a future one
     if t is None:
@@ -3807,6 +3831,7 @@ CLAIM_GPU = re.compile(r"GPU\s*(\d+(?:\s*[-–~]\s*\d+(?![\d.]*\s*(?:worker|进�
                        r"|\s+\d+(?![\d.]*\s*(?:worker|进程|个|集|h|min|分)))*)")
 CLAIM_END_WORDS = ("完", "预计", "ETA", "≈", "until")
 CLAIM_GRACE_MIN = 30
+CLAIM_EPOCH = re.compile(r"(?:^|·)\s*epoch\s+预计=(\d{9,11})(?:\s+写于=(\d{9,11}))?\s*(?:·|$)")   # the absolute instants dingo writes
 CLAIM_EXIT_BUSY = 3          # someone else's live claim
 CLAIM_EXIT_STALE = 4         # only stale claims are in the way
 
@@ -3980,9 +4005,15 @@ def parse_claim(line, written=None):
     task = parts[1]
     field = parts[2] if len(parts) > 2 else None
     cards = claim_cards(line, field)
-    start, end = claim_window(line.strip(), written)
+    ep = CLAIM_EPOCH.search(line)
+    if ep:                                  # written by `claim add` 0.5.7+: the instants, not wall-clock text
+        start, end = None, float(ep.group(1))
+        written_t = float(ep.group(2)) if ep.group(2) else claim_written(line)
+    else:                                   # a hand-written or older line: its labelled times (bare = this machine's zone)
+        start, end = claim_window(line.strip(), written)
+        written_t = claim_written(line)
     done = CLAIM_DONE.search(line)
-    return {"written_t": claim_written(line), "who": who, "task": task, "cards": ",".join(sorted(cards)), "card_set": cards,
+    return {"written_t": written_t, "legacy": not ep and claim_has_bare_time(line), "who": who, "task": task, "cards": ",".join(sorted(cards)), "card_set": cards,
             "until": parts[3] if len(parts) > 3 else "", "start_t": start, "until_t": end,
             "done_flag": done.group(1).rstrip("）),;；。") if done else None, "line": line.rstrip("\n")}
 
@@ -4080,6 +4111,11 @@ def done_flag_hit(c, base=None):
         return os.path.isfile(flag) and (since is None or os.path.getmtime(flag) >= since - 60)
     except OSError:
         return False
+
+
+def claim_has_bare_time(text):
+    """A time with no 柏林 / box label anywhere before it: read in this machine's zone."""
+    return any(x[2] is None for x in claim_times(text or ""))
 
 
 def claim_written(text):
@@ -4225,6 +4261,8 @@ def cmd_claim(args):
             print(f"  {r['who']:<22} 卡 {r['cards']:<6} 预计 {end:<16} {CLAIM_STATE_TEXT[r['state']]}")
         if not rows:
             print("  (nobody)")
+        if any(r.get("legacy") for r in rows):
+            print("  (lines marked by an unlabelled HH:MM are read in this machine's zone; write 柏林 / box before the time)")
         if procs is None:
             print("  (nvidia-smi not available: stale = by time only)")
         claim_alert(path, args.alert, [stale_msg(c, path) for c, r in zip(claims, rows) if r["state"] == "stale"])
@@ -4316,7 +4354,9 @@ def cmd_claim(args):
         fields.append("完成标志 " + args.done)
     else:
         eprint("⚠️  no --done flag: remove the line yourself when the job ends (dingo-pack claim remove)")
-    fields.append("写于 " + fmt_berlin(now()))
+    t_w = now()
+    fields.append("写于 " + fmt_berlin(t_w))
+    fields.append(f"epoch 预计={int(end)} 写于={int(t_w)}")
     line = CLAIM_SEP.join(fields)
     lk = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
     try:
