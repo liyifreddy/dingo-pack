@@ -314,7 +314,16 @@ def proc_table():
 # DINGO_FAKE_PROC points the readers at a fake tree for the self-tests.
 PROC_ROOT = os.environ.get("DINGO_FAKE_PROC") or "/proc"
 # this file, resolved at import: the watch moves to / (chdir) and a relative __file__ would then miss
-SELF = os.path.abspath(__file__)
+def _self_path(f):
+    if f.startswith("<"):                     # python3 - < dingo-pack: nothing on disk to resolve
+        return f
+    try:
+        return os.path.abspath(f)
+    except OSError:                           # cwd deleted: abspath needs getcwd
+        return f
+
+
+SELF = _self_path(__file__)
 PROC_READ_TIMEOUT = float(os.environ.get("DINGO_PROC_TIMEOUT", "0.3"))
 STUCK_STATES = ("D", "X")
 # kernel wait points of network file systems (9p = /mnt/* under WSL, NFS, CIFS / SMB, FUSE)
@@ -3871,8 +3880,13 @@ class _FixedZone(__import__("datetime").tzinfo):
 
     def fromutc(self, d):
         import datetime as dt
-        guess = d + dt.timedelta(hours=1 if self.label == "柏林" else 8)
-        return d + self.utcoffset(guess.replace(tzinfo=None))
+        if self.label != "柏林":
+            return d + dt.timedelta(hours=8)
+        y = d.year                            # EU rule in UTC: summer time from 01:00 UTC on the last Sunday
+        last_sun = lambda m: max(dt.datetime(y, m, day) for day in range(25, 32) if dt.datetime(y, m, day).weekday() == 6)
+        u = d.replace(tzinfo=None)            # of March to 01:00 UTC on the last Sunday of October
+        summer = last_sun(3).replace(hour=1) <= u < last_sun(10).replace(hour=1)
+        return d + dt.timedelta(hours=2 if summer else 1)
 
 
 def _clock(mon, day, hh, mm, tz, ref, after=True):

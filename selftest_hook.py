@@ -24,12 +24,12 @@ cases = [  # (command, expected: deny / hint / silent)
  ("python3 ~/.local/bin/dingo-pack run --heavy -- pytest", "silent"),
  ("echo 'python run_all.py'", "silent"),
  ("cp -r /mnt/g/Projects/big ~/x", "deny"),
- ("cp /mnt/g/Work/a.md ~/a.md", "hint"),
+ ("cp /mnt/g/data/a.md ~/a.md", "hint"),
  ("grep -rn foo /mnt/g", "deny"),
- ("grep -n foo /mnt/g/Work/notes/AGENTS.md", "silent"),
+ ("grep -n foo /mnt/g/data/notes/AGENTS.md", "silent"),
  ("tar -cf /mnt/g/x.tar ~/data", "deny"),
  ("dingo-pack run --io -- tar -cf /mnt/g/x.tar ~/data", "silent"),
- ("find /mnt/g/Work -maxdepth 1 -name '*.md'", "hint"),
+ ("find /mnt/g/data -maxdepth 1 -name '*.md'", "hint"),
  ("make -j8", "deny"),
 ]
 bad = 0

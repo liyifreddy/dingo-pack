@@ -15,6 +15,7 @@ import glob
 import json
 import re
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1520,8 +1521,14 @@ def _berlin_epoch(dt_s, hhmm):
     try:
         from zoneinfo import ZoneInfo
         tz = ZoneInfo("Europe/Berlin")
-    except Exception:
-        return None
+    except Exception:                 # Python 3.8: the tool's fixed-zone fallback, as in _bt
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("dingo_pack_tz", TOOL)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        tz = mod._zone("柏林")
     d = dt.datetime.fromtimestamp(time.time() + dt_s, tz)
     h, m = hhmm.split(":")
     return d.replace(hour=int(h), minute=int(m), second=0, microsecond=0).timestamp()
@@ -1539,7 +1546,7 @@ def _fake_nvsmi(E, busy=None):
 
 
 def t_claims(E):
-    f = E.path("CLAIM_box19.txt")
+    f = E.path("CLAIM_gpu-a.txt")
     hm = lambda dt: _bt(dt)                          # a "柏林 HH:MM" is Berlin time on any machine
     with open(f, "w") as fh:
         fh.write(f"X-0101-ih · ih 达标批 · 0,1 · box 03:30（＝柏林 {hm(3600)}）\n")
@@ -1560,7 +1567,7 @@ def t_claims(E):
     d = E.run("claim", "check", "--file", f, "--who", "D-0101-dr", "--cards", "2", env=busy)
     check("claim check: past its end but the card still computes -> still in use (overdue), exit 3",
           d.returncode == 3 and "overdue" in d.stdout, d.stdout)
-    g = E.path("CLAIM_box22.txt")                # 09-12 h ahead must still count (10-06 bug: "nearest" picked last night)
+    g = E.path("CLAIM_gpu-b.txt")                # 09-12 h ahead must still count (10-06 bug: "nearest" picked last night)
     with open(g, "w") as fh:
         fh.write(f"Q-0101-late · 夜里的活 · 0 · 柏林 {hm(14 * 3600)}\n")
     lt = E.run("claim", "check", "--file", g, "--who", "D-0101-dr", "--cards", "0", env=idle)
@@ -1583,8 +1590,8 @@ def t_claims(E):
 
 
 def t_claim_freeform(E):
-    """The lines people actually wrote on box22 on 10-05 (shapes copied; times moved to around now)."""
-    f = E.path("CLAIM_box22.txt")
+    """The lines people actually wrote on gpu-b on 10-05 (shapes copied; times moved to around now)."""
+    f = E.path("CLAIM_gpu-b.txt")
     idle = _fake_nvsmi(E)
     with open(f, "w") as fh:
         fh.write("# 模板：持有者 session：\n持有者 session：\n状态：未领取\n")
@@ -1623,7 +1630,7 @@ def t_claim_freeform(E):
 
 def t_claim_release(E):
     os.makedirs(E.path("runs"))
-    f = E.path("CLAIM_box22.txt")
+    f = E.path("CLAIM_gpu-b.txt")
     flag = E.path("C203", "ALL_DONE")
     os.makedirs(os.path.dirname(flag))
     idle = _fake_nvsmi(E)
@@ -1659,7 +1666,7 @@ def t_claim_release(E):
     check("claim wait: past its end but the card still computes -> keeps waiting (timeout 75), no stale alert",
           s3.returncode == 75 and open(al[0]).read().count("J-0101-pip") == 1 if al else False, s3.stdout)
     # an undated line keeps its day after dingo rewrites the file (mtime moves to now)
-    g = E.path("CLAIM_box20.txt")
+    g = E.path("CLAIM_gpu-c.txt")
     with open(g, "w") as fh:
         fh.write(f"S-0101-old · 旧 · 0 · 柏林 {hm(-2 * 3600)}\n")
         fh.write(f"P-0101-x · x · 1 · 柏林 {hm(3600)} · 完成标志 {flag}\n")
@@ -1757,6 +1764,45 @@ def t_probe_readonly(E):
     body = src[i:j]
     bad = [w for w in ("kill", "remove(", "unlink", "rmtree", "write_atomic", '"w"', '"a"', "makedirs", "rename") if w in body]
     check("probe: no kill / delete / write in probe_here", not bad, str(bad))
+
+
+def t_probe_deleted_cwd(E):
+    """The probe as boxes sends it (python3 - < dingo-pack) runs from a deleted cwd (0.5.7 crashed in abspath)."""
+    d = E.path("gone_cwd")
+    data = E.path("probe_data")
+    os.makedirs(d)
+    os.makedirs(data, exist_ok=True)
+    sh_ = f"cd {shlex.quote(d)} && rmdir {shlex.quote(d)} && {shlex.quote(PY)} - _probe --data {shlex.quote(data)} --no-du"
+    with open(E.tool) as src:
+        r = subprocess.run(["bash", "-c", sh_], stdin=src, env=E.env, capture_output=True, text=True, timeout=90)
+    check("probe: runs over stdin from a deleted cwd and prints its result",
+          r.returncode == 0 and r.stdout.strip() and "Traceback" not in r.stderr, r.stdout[-300:] + r.stderr[-500:])
+
+
+def t_zone_fallback(E):
+    """_FixedZone (no tz database) follows the EU rule, the October fall-back hour included."""
+    import datetime as dt
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("dingo_pack_fz", E.tool)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    fz = mod._FixedZone("柏林")
+    utc = dt.timezone.utc
+    shown = lambda y, mo, da, h, mi: dt.datetime(y, mo, da, h, mi, tzinfo=utc).astimezone(fz).strftime("%m-%d %H:%M")
+    got = [shown(2026, 10, 25, 0, 30), shown(2026, 10, 25, 1, 30), shown(2026, 3, 29, 0, 30), shown(2026, 3, 29, 1, 30)]
+    check("zone fallback: 10-25 00:30/01:30 UTC = 02:30/02:30, 03-29 00:30/01:30 UTC = 01:30/03:30",
+          got == ["10-25 02:30", "10-25 02:30", "03-29 01:30", "03-29 03:30"], str(got))
+    try:
+        from zoneinfo import ZoneInfo
+        zi = ZoneInfo("Europe/Berlin")
+    except Exception:
+        return
+    t0 = dt.datetime(2025, 1, 1, tzinfo=utc)
+    bad = [t0 + dt.timedelta(hours=i) for i in range(17520)
+           if (t0 + dt.timedelta(hours=i)).astimezone(fz).replace(tzinfo=None) != (t0 + dt.timedelta(hours=i)).astimezone(zi).replace(tzinfo=None)]
+    check("zone fallback: matches Europe/Berlin hour by hour over 2025-2026", not bad, str(bad[:4]))
 
 
 def t_tasks(E):
@@ -1979,7 +2025,7 @@ def t_claim_review(E):
     try:
         E.run("claim", "sweep", "--file", f, cwd="/")
     finally:
-        os.chdir(E.base)
+        os.chdir(HERE)                           # not E.base: the sandbox is removed and later tests would run in a deleted cwd
     txt = open(f).read()
     check("claim sweep: '*', an existing directory and a flag older than the line remove nothing",
           all(w in txt for w in ("B-0101-star", "C-0101-dir", "D-0101-old", "E-0101-rel")), txt)
@@ -1993,7 +2039,7 @@ def t_claim_review(E):
         fh.write(f"R-0101-range · x · GPU 0-3 · 预计 柏林 {_bt(3600, date=True)} 完\n")
         fh.write(f"T-0101-dash · 冒烟时用 GPU 4–5 · 预计 柏林 {_bt(3600, date=True)} 完\n")
         fh.write(f"N-0101-desc · 拷数据（无卡模式开机后的副本）· 全卡 · 预计 柏林 {_bt(3600, date=True)} 完\n")
-        fh.write(f"box14 GPU 6 · train · 预计 柏林 {_bt(3600, date=True)} 完\n")
+        fh.write(f"gpu-d GPU 6 · train · 预计 柏林 {_bt(3600, date=True)} 完\n")
         fh.write("输出目录（都在 /root 下）：W2_1006 · W194/runs_sl\n")
     l = E.run("claim", "list", "--file", g, "--json", env=idle)
     try:
@@ -2002,7 +2048,7 @@ def t_claim_review(E):
         cards = {}
     check("claim cards: 'GPU 0-3' and 'GPU 4–5' are ranges; '无卡' in a description does not free the cards; a line "
           "whose first field has spaces still blocks; a filled-in template field is not a claim",
-          cards == {"R-0101-range": "0,1,2,3", "T-0101-dash": "4,5", "N-0101-desc": "*", "box14 GPU 6": "6"}, str(cards))
+          cards == {"R-0101-range": "0,1,2,3", "T-0101-dash": "4,5", "N-0101-desc": "*", "gpu-d GPU 6": "6"}, str(cards))
     z1 = E.run("claim", "list", "--file", g, "--json", env=idle)
     z2 = E.run("claim", "list", "--file", g, "--json", env=dict(idle, DINGO_BERLIN_TZ="No/Such_Zone", DINGO_BOX_TZ="No/Such_Zone", TZ="Asia/Shanghai"))   # a box's clock
     try:
@@ -2948,7 +2994,7 @@ def t_guard_exit_note(E):
           len(ex) == 1 and ex[0].get("signal") == "SIGTERM" and "SIGTERM" in (gj.get("exited") or ""),
           (rc, ex, gj))
 
-TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_readonly, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
+TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_deleted_cwd, t_probe_readonly, t_zone_fallback, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]
