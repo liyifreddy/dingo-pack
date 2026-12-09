@@ -17,6 +17,8 @@ dingo-pack resume --midway --via print      # the command that continues each of
 
 🌐 **English** · [Deutsch](https://github.com/liyifreddy/dingo-pack/blob/main/README.de.md) · [中文](https://github.com/liyifreddy/dingo-pack/blob/main/README.zh-CN.md)
 
+[![PyPI](https://img.shields.io/pypi/v/dingo-pack)](https://pypi.org/project/dingo-pack/)
+
 The pack eats in order: dingoes share a kill without a scramble. dingo-pack is the pack
 leader for a dozen coding agents on one machine. Its five core jobs:
 
@@ -44,7 +46,7 @@ Three steps:
 
 ```sh
 # 1. install
-pipx install git+https://github.com/liyifreddy/dingo-pack
+pipx install dingo-pack
 
 # 2. check: doctor ends with what is still missing, one command each - run those
 dingo-pack doctor
@@ -67,7 +69,7 @@ One file, Python ≥ 3.8, standard library only. Linux, macOS and WSL.
 
 ## Release and installation demo
 
-Current release: **0.5.4**. Install it from PyPI with pip or pipx:
+Install it from PyPI with pip or pipx:
 
 ```sh
 python3 -m pip install dingo-pack        # or: pipx install dingo-pack
@@ -82,7 +84,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 .venv-demo/bin/dingo-pack run --heavy --threads 1 --mem 64M -- python3 -c 'print("hello")'
 ```
 
-Expected from either: `dingo-pack 0.5.4`; the source demo also prints `hello`
+Expected from either: `dingo-pack <version>`; the source demo also prints `hello`
 (admission may wait). State and locks must live on a local disk; leave `DINGO_HOME`
 at its default, outside a WSL mounted drive. `boxes`, `tokens`, adapter validation
 and task/wait columns are included; `dispatch` and the full three-table crosscheck
@@ -124,7 +126,7 @@ Claude Code has a built-in session/token adapter. Codex and OpenCode can share t
 queue, but automatic session discovery, token counts, resume and close are not
 provided for them. External read-only adapters can extend `top`/`tokens`/task columns;
 [ADAPTERS](ADAPTERS.md) defines that interface. Roster and ghosts are still Claude-specific.
-Agent UI sessions were not launched for this candidate's tests.
+Agent UI sessions were not launched for these tests.
 
 Sources: [Codex instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [skills](https://learn.chatgpt.com/docs/build-skills),

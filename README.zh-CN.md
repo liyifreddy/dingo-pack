@@ -17,6 +17,8 @@ dingo-pack resume --midway --via print      # 打印每个的续起命令
 
 🌐 [English](https://github.com/liyifreddy/dingo-pack/blob/main/README.md) · [Deutsch](https://github.com/liyifreddy/dingo-pack/blob/main/README.de.md) · **中文**
 
+[![PyPI](https://img.shields.io/pypi/v/dingo-pack)](https://pypi.org/project/dingo-pack/)
+
 野犬群按次序吃：一群澳洲野犬分食的时候不抢不挤。dingo-pack 是一台机器上十几个编程 agent 的「狗王」，核心五件事：
 
 1. **重活排名额**：测试、构建、训练、导出排队（`run --heavy`）。
@@ -33,7 +35,7 @@ dingo-pack resume --midway --via print      # 打印每个的续起命令
 
 ```sh
 # 1. 装
-pipx install git+https://github.com/liyifreddy/dingo-pack
+pipx install dingo-pack
 
 # 2. 查：doctor 最后一节列出还差什么，每条一句话、一条命令，照着跑
 dingo-pack doctor
@@ -55,7 +57,7 @@ WSL 里把状态目录挪出 `/mnt/`。全齐时打一行 `Setup: all in place.`
 
 ## 版本与安装演示
 
-当前发布版本 **0.5.4**，可用 pip 或 pipx 从 PyPI 安装：
+可用 pip 或 pipx 从 PyPI 安装：
 
 ```sh
 python3 -m pip install dingo-pack        # 或：pipx install dingo-pack
@@ -70,7 +72,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 .venv-demo/bin/dingo-pack run --heavy --threads 1 --mem 64M -- python3 -c 'print("hello")'
 ```
 
-两条路预期都打 `dingo-pack 0.5.4`；源码那条还会打 `hello`，资源准入可能需要排队。
+两条路预期都打 `dingo-pack <版本号>`；源码那条还会打 `hello`，资源准入可能需要排队。
 状态与锁放本地盘，`DINGO_HOME` 保持默认，不放 WSL 挂载盘。已含 `boxes`、`tokens`、
 适配器校验及任务与等待列；`watch`、`dispatch` 和完整三表 crosscheck 仍是设计。
 见 [CHANGELOG](CHANGELOG.md) 与 [发布步骤](RELEASING.md)。
@@ -108,7 +110,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 内置会话与 token 适配器目前只有 Claude Code。Codex、OpenCode 能共用排队命令，
 其自动会话发现、token 读取、恢复和关闭尚未提供。可通过外部只读适配器扩展
 `top`、`tokens` 和任务列，接口见 [ADAPTERS](ADAPTERS.md)。名册和 ghosts 仍直接接 Claude。
-本候选测试没有启动三种 agent 的交互会话。
+这些测试没有启动三种 agent 的交互会话。
 
 依据：[Codex 指令](https://learn.chatgpt.com/docs/agent-configuration/agents-md)、
 [skills](https://learn.chatgpt.com/docs/build-skills)、

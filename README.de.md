@@ -17,6 +17,8 @@ dingo-pack resume --midway --via print      # the command that continues each of
 
 🌐 [English](https://github.com/liyifreddy/dingo-pack/blob/main/README.md) · **Deutsch** · [中文](https://github.com/liyifreddy/dingo-pack/blob/main/README.zh-CN.md)
 
+[![PyPI](https://img.shields.io/pypi/v/dingo-pack)](https://pypi.org/project/dingo-pack/)
+
 Das Rudel frisst der Reihe nach: Dingos teilen sich eine Beute ohne Gerangel. dingo-pack ist der
 Rudelführer für ein Dutzend Coding-Agenten auf einer Maschine. Seine fünf Kernaufgaben:
 
@@ -44,7 +46,7 @@ Drei Schritte:
 
 ```sh
 # 1. installieren
-pipx install git+https://github.com/liyifreddy/dingo-pack
+pipx install dingo-pack
 
 # 2. prüfen: doctor endet mit dem, was noch fehlt, je ein Befehl - die führst du aus
 dingo-pack doctor
@@ -67,7 +69,7 @@ Eine Datei, Python ≥ 3.8, nur die Standardbibliothek. Linux, macOS und WSL.
 
 ## Release und Installations-Demo
 
-Aktuelles Release: **0.5.4**. Installiere es von PyPI mit pip oder pipx:
+Installiere es von PyPI mit pip oder pipx:
 
 ```sh
 python3 -m pip install dingo-pack        # or: pipx install dingo-pack
@@ -82,7 +84,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 .venv-demo/bin/dingo-pack run --heavy --threads 1 --mem 64M -- python3 -c 'print("hello")'
 ```
 
-Erwartet wird bei beiden: `dingo-pack 0.5.4`; die Quell-Demo gibt zusätzlich `hello` aus
+Erwartet wird bei beiden: `dingo-pack <Version>`; die Quell-Demo gibt zusätzlich `hello` aus
 (die Zulassung kann warten). Zustand und Locks müssen auf einer lokalen Platte liegen; lass `DINGO_HOME`
 auf dem Standardwert, außerhalb eines in WSL eingebundenen Laufwerks. `boxes`, `tokens`, die Adapter-Validierung
 und die Task-/Wait-Spalten sind enthalten; `dispatch` und der vollständige Drei-Tabellen-Abgleich
@@ -124,7 +126,7 @@ Claude Code hat einen eingebauten Session-/Token-Adapter. Codex und OpenCode kö
 Queue nutzen, aber automatische Session-Erkennung, Token-Zählung, Resume und Close gibt es für sie
 nicht. Externe, nur lesende Adapter können `top`/`tokens`/Task-Spalten erweitern;
 [ADAPTERS](ADAPTERS.md) definiert diese Schnittstelle. Roster und Ghosts sind weiterhin Claude-spezifisch.
-Für die Tests dieses Kandidaten wurden keine Agent-UI-Sessions gestartet.
+Für diese Tests wurden keine Agent-UI-Sessions gestartet.
 
 Quellen: [Codex-Anweisungen](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [Skills](https://learn.chatgpt.com/docs/build-skills),
