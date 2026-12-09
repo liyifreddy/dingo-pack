@@ -60,7 +60,7 @@ import subprocess
 import sys
 import time
 
-__version__ = "0.5.8"
+__version__ = "0.5.9"
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -2876,7 +2876,7 @@ def doctor_checks(args):
         old = [c["who"] for c in read_claims(cf) if c.get("legacy")]
         if old:
             yield ("info", "claims", f"{cf}: {len(old)} line(s) without dingo's absolute time and with an unlabelled HH:MM "
-                   f"({', '.join(old[:3])}): read in this machine's zone", "write '柏林 HH:MM' / 'box HH:MM', or re-add with `dingo-pack claim add`")
+                   f"({', '.join(old[:3])}): read in this machine's zone", f"write '{home_label()} HH:MM' before the time, or re-add with `dingo-pack claim add`")
     total, avail = meminfo()
     reserve = reserve_bytes(cfg)
     if avail is None:
@@ -3311,10 +3311,9 @@ BOX_RE = re.compile(r"(?i)\bbox\s?(\d+)\b")
 STAMP_RE = re.compile(r"(?:状态|(?i:\bstatus\b))[^\d]{0,20}(?:(\d{1,2})-(\d{1,2})\s*)?[^\d]{0,6}(\d{1,2}):(\d{2}|\dx)")  # when it was written
 DATED_T = re.compile(r"(\d{1,2})-(\d{1,2})\s*(?:约\s*)?(\d{1,2}):(\d{2}|\dx)")
 # An expected finish needs a word that says so: "预计 / 约 … 完 / ETA / 跑完" and a time
-# within a short window after it; inside that window a Berlin time ("＝柏林 HH:MM") wins.
+# within a short window after it; inside that window a time in the written label ("＝<label> HH:MM") wins.
 ETA_KEY = re.compile(r"(?i)预计|约(?=[^，。;；]{0,20}完)|\bETA\b|跑完|完成于")
 ETA_BEFORE = re.compile(r"(\d{1,2}):(\d{2}|\dx)\s*前")
-BERLIN_T = re.compile(r"[＝=]\s*柏林\s*(\d{1,2}):(\d{2}|\dx)")
 ANY_T = re.compile(r"(\d{1,2}):(\d{2}|\dx)")
 
 
@@ -3347,14 +3346,23 @@ def _at(hh, mm, ref, tz=None):
     return _wall(None, None, hh, mm, ref, tz)
 
 
+def anchor_t_re():
+    """'＝<label> HH:MM': the status line's own-zone equivalent of a time given in another zone."""
+    return re.compile(r"[＝=]\s*(?:" + "|".join(re.escape(k) for k in anchor_labels()) + r")\s*(\d{1,2}):(\d{2}|\dx)")
+
+
 def _tz_at(line, pos):
-    """The zone a status-line time at pos is written in: a '柏林' / 'box' label just before it, else
-    Berlin when the line names Berlin anywhere (shepherd stamps '【状态 柏林 HH:MM】'), else this machine's zone."""
+    """The zone a status-line time at pos is written in: the nearest time label just before it, else the
+    written label's zone when the line names it anywhere (shepherd stamps '【状态 <label> HH:MM】'; the
+    legacy label too), else this machine's zone."""
     pre = line[max(0, pos - 10):pos]
-    for label in ("柏林", "box"):
-        if label in pre and pre.rfind(label) == max(pre.rfind("柏林"), pre.rfind("box")):
-            return _zone(label)
-    return _zone("柏林") if "柏林" in line else None
+    found = [(pre.rfind(k), k) for k in time_labels()[0] if k in pre and re.search(r"(?<![A-Za-z])" + re.escape(k) + r"(?![A-Za-z])", pre)]
+    if found:
+        return _zone(max(found, key=lambda x: (x[0] + len(x[1]), len(x[1])))[1])
+    for k in anchor_labels():
+        if k in line:
+            return _zone(k)
+    return None
 
 
 def parse_status(line, written):
@@ -3379,7 +3387,7 @@ def parse_status(line, written):
     for k in ETA_KEY.finditer(line):
         win = line[k.end():k.end() + 40]
         dated = DATED_T.search(win)
-        hit = dated or BERLIN_T.search(win) or ANY_T.search(win)
+        hit = dated or anchor_t_re().search(win) or ANY_T.search(win)
         if hit:
             break
     if not hit:
@@ -3395,16 +3403,18 @@ def parse_status(line, written):
 
 
 def _stamp(line):
-    """The status line's own time: its '＝柏林 HH:MM' if it gives one, never a 'box HH:MM' (Berlin + 6 h)."""
+    """The status line's own time: its '＝<label> HH:MM' if it gives one, never one in another zone only."""
     line = line or ""
     st = STAMP_RE.search(line)
     if not st:
         return None
     head = line[st.start():st.end() + 24]
-    b = re.search(r"[＝=]\s*柏林\s*(?:(\d{1,2})-(\d{1,2})\s*)?(\d{1,2}):(\d{2}|\dx)", head)
+    anchors = "|".join(re.escape(k) for k in anchor_labels())
+    b = re.search(r"[＝=]\s*(?:" + anchors + r")\s*(?:(\d{1,2})-(\d{1,2})\s*)?(\d{1,2}):(\d{2}|\dx)", head)
     if b:
         return b
-    if re.search(r"box\s*(?:\d{1,2}-\d{1,2}\s*)?$", line[:st.start(3)]):
+    others = [re.escape(k) for k in time_labels()[0] if k not in anchor_labels()]
+    if others and re.search(r"(?:" + "|".join(others) + r")\s*(?:\d{1,2}-\d{1,2}\s*)?$", line[:st.start(3)]):
         return None                         # only a box time: cannot tell Berlin from it
     return st
 
@@ -3828,12 +3838,11 @@ def cmd_queue(args):
 
 
 # box claims: one line per job in a plain text file on the box. dingo writes
-#   who · task · cards · 预计完成 柏林 MM-DD HH:MM · 完成标志 PATH · 写于 柏林 MM-DD HH:MM
+#   who · task · cards · 预计完成 <label> MM-DD HH:MM · 完成标志 PATH · 写于 <label> MM-DD HH:MM
 # and also reads the free-form lines people write by hand ("job-17 · GPU 0: … started 01:43 … expected 10-06 05:05 done").
 # A line whose done flag exists is removed by the next claim command run on that box (check / add / wait / sweep / watch);
 # a line past its expected end + grace, with no compute process on its cards, is "stale": reported and alerted, never deleted.
 CLAIM_SEP = " · "
-CLAIM_TIME = re.compile(r"(?:(柏林|box)\s*)?(?:(\d{1,2})-(\d{1,2})\s+)?(?<![\d:])(\d{1,2}):(\d{2}|\dx)(?!\d)")
 CLAIM_DUR = re.compile(r"预计\s*约?\s*(\d+(?:\.\d+)?)\s*(h|小时|min|分钟)")
 CLAIM_DONE = re.compile(r"(?:完成标志|done=)\s*(\S*/\S*)")      # only a path: "跑完写完成标志" alone is not one
 CLAIM_GPU = re.compile(r"GPU\s*(\d+(?:\s*[-–~]\s*\d+(?![\d.]*\s*(?:worker|进程|个|集|h|min|分))|\s*[/,，、]\s*\d+"
@@ -3845,9 +3854,55 @@ CLAIM_EXIT_BUSY = 3          # someone else's live claim
 CLAIM_EXIT_STALE = 4         # only stale claims are in the way
 
 
+# Time labels: a word written before a time that names its zone ("UTC 12-09 20:15"). The config's
+# "time_labels" ({label: IANA zone}) adds or overrides labels; "time_label" is the one dingo writes and
+# reads a status line in when the line names it anywhere. Default: UTC. The two labels written by
+# releases before 0.5.9 stay readable (LEGACY_LABELS; zones from DINGO_BERLIN_TZ / DINGO_BOX_TZ).
+DEFAULT_TIME_LABEL = "UTC"
+LEGACY_LABELS = {"柏林": ("DINGO_BERLIN_TZ", "Europe/Berlin"), "box": ("DINGO_BOX_TZ", "Asia/Shanghai")}
+_LABELS_CACHE = {}
+
+
+def time_labels():
+    """({label: zone name}, the label dingo writes). Read once per process."""
+    if "v" not in _LABELS_CACHE:
+        cfg = config()
+        labels = {k: os.environ.get(e, z) for k, (e, z) in LEGACY_LABELS.items()}
+        labels[DEFAULT_TIME_LABEL] = "UTC"
+        extra = cfg.get("time_labels") or {}
+        if isinstance(extra, dict):
+            labels.update({str(k).strip(): str(v).strip() for k, v in extra.items() if str(k).strip() and v})
+        home = str(os.environ.get("DINGO_TIME_LABEL") or cfg.get("time_label") or DEFAULT_TIME_LABEL).strip()
+        if home not in labels:
+            home = DEFAULT_TIME_LABEL
+        _LABELS_CACHE["v"] = (labels, home)
+    return _LABELS_CACHE["v"]
+
+
+def home_label():
+    return time_labels()[1]
+
+
+def anchor_labels():
+    """Labels whose time a status line is stamped in: the written one, and the legacy one dingo wrote before."""
+    return [home_label()] + [k for k in LEGACY_LABELS if k != "box" and k != home_label()]
+
+
+def label_alt():
+    """Regex alternation of every known label, longest first."""
+    return "|".join(re.escape(k) for k in sorted(time_labels()[0], key=len, reverse=True))
+
+
+def claim_time_re():
+    return re.compile(r"(?:(" + label_alt() + r")\s*)?(?:(\d{1,2})-(\d{1,2})\s+)?(?<![\d:])(\d{1,2}):(\d{2}|\dx)(?!\d)")
+
+
+def written_re():
+    return re.compile(r"写于\s*(" + label_alt() + r")?\s*(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})")
+
+
 def _zone(label):
-    name = {"柏林": os.environ.get("DINGO_BERLIN_TZ", "Europe/Berlin"),
-            "box": os.environ.get("DINGO_BOX_TZ", "Asia/Shanghai")}.get(label)
+    name = time_labels()[0].get(label)
     if not name:
         return None
     try:
@@ -3858,14 +3913,22 @@ def _zone(label):
 
 
 class _FixedZone(__import__("datetime").tzinfo):
-    """Berlin (CET / CEST by the EU rule) or the box (UTC+8) without a tz database."""
+    """A zone without a tz database: Central European (CET / CEST by the EU rule), UTC+8, or UTC.
+    The rule comes from the label's zone name, else from the legacy label itself."""
     def __init__(self, label):
         self.label = label
+        name = time_labels()[0].get(label, "")
+        if name in ("UTC", "Etc/UTC", "GMT", "Etc/GMT", "Z"):
+            self.rule = "utc"
+        elif name in ("Asia/Shanghai", "Asia/Hong_Kong", "Asia/Taipei", "Asia/Singapore") or label == "box":
+            self.rule = "+8"
+        else:
+            self.rule = "eu"
 
     def utcoffset(self, d):
         import datetime as dt
-        if self.label != "柏林":
-            return dt.timedelta(hours=8)
+        if self.rule != "eu":
+            return dt.timedelta(hours=8 if self.rule == "+8" else 0)
         y = d.year
         last_sun = lambda m: max(dt.datetime(y, m, day) for day in range(25, 32) if dt.datetime(y, m, day).weekday() == 6)
         start, end = last_sun(3).replace(hour=2), last_sun(10).replace(hour=3)
@@ -3880,8 +3943,8 @@ class _FixedZone(__import__("datetime").tzinfo):
 
     def fromutc(self, d):
         import datetime as dt
-        if self.label != "柏林":
-            return d + dt.timedelta(hours=8)
+        if self.rule != "eu":
+            return d + dt.timedelta(hours=8 if self.rule == "+8" else 0)
         y = d.year                            # EU rule in UTC: summer time from 01:00 UTC on the last Sunday
         last_sun = lambda m: max(dt.datetime(y, m, day) for day in range(25, 32) if dt.datetime(y, m, day).weekday() == 6)
         u = d.replace(tzinfo=None)            # of March to 01:00 UTC on the last Sunday of October
@@ -3913,20 +3976,23 @@ def _clock(mon, day, hh, mm, tz, ref, after=True):
     return t
 
 
-def fmt_berlin(t):
+def fmt_home(t):
+    """'<label> MM-DD HH:MM' in the label dingo writes (config time_label, default UTC)."""
     import datetime as dt
-    tz = _zone("柏林")
+    label = home_label()
+    tz = _zone(label)
     d = dt.datetime.fromtimestamp(t, tz) if tz else dt.datetime.fromtimestamp(t)
-    return d.strftime("柏林 %m-%d %H:%M")
+    return label + d.strftime(" %m-%d %H:%M")
 
 
 def claim_times(text):
     """Every time in a claim line: (start, end, label, mon, day, hh, mm, kind) with kind start / end / other.
     "起" next to a time = start; any time after an end word ("预计", "完", "≈" ...), or with "完" / "前" right after = end.
-    "box 04:45（＝柏林 22:45）": the two are one instant -- only the Berlin one is kept, with the box one's kind."""
+    "box 04:45（＝<label> 22:45）": the two are one instant -- only the written label's one is kept, with the other one's kind."""
     out = []
     zone = None
-    for m in CLAIM_TIME.finditer(text):
+    anchors = anchor_labels()
+    for m in claim_time_re().finditer(text):
         label = m.group(1)
         if label:
             zone = label
@@ -3941,7 +4007,7 @@ def claim_times(text):
             kind = "other"
         item = [m.start(), m.end(), label or zone, m.group(2), m.group(3), m.group(4), m.group(5), kind]
         gap = text[out[-1][1]:m.start()] if out else None
-        if out and label == "柏林" and gap is not None and len(gap) <= 3 and re.fullmatch(r"\s*[（(]?\s*[＝=]\s*", gap):
+        if out and label in anchors and gap is not None and len(gap) <= 3 and re.fullmatch(r"\s*[（(]?\s*[＝=]\s*", gap):
             item[7] = out[-1][7] if out[-1][7] != "other" else kind
             out[-1] = item                  # the Berlin equivalent replaces the box time
             continue
@@ -3953,9 +4019,9 @@ def claim_window(text, written):
     """(start, end) of a claim line as epochs; either may be None. `written` = when the line was written
     (its "写于" stamp, else when dingo first saw it, else the file's last change: never earlier than the truth)."""
     times = claim_times(text)
-    w = re.search(r"写于\s*(柏林|box)?\s*(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})", text)
+    w = written_re().search(text)
     if w:
-        written = _clock(w.group(2), w.group(3), w.group(4), w.group(5), _zone(w.group(1) or "柏林"), written or now()) or written
+        written = _clock(w.group(2), w.group(3), w.group(4), w.group(5), _zone(w.group(1) or home_label()), written or now()) or written
         times = [x for x in times if not (x[0] >= w.start() and x[1] <= w.end())]
     written = written or now()
     starts = [t for t in (_clock(x[3], x[4], x[5], x[6], _zone(x[2]), written, after=False)
@@ -4128,13 +4194,13 @@ def done_flag_hit(c, base=None):
 
 
 def claim_has_bare_time(text):
-    """A time with no 柏林 / box label anywhere before it: read in this machine's zone."""
+    """A time with no time label anywhere before it: read in this machine's zone."""
     return any(x[2] is None for x in claim_times(text or ""))
 
 
 def claim_written(text):
-    w = re.search(r"写于\s*(柏林|box)?\s*(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})", text or "")
-    return _clock(w.group(2), w.group(3), w.group(4), w.group(5), _zone(w.group(1) or "柏林"), now()) if w else None
+    w = written_re().search(text or "")
+    return _clock(w.group(2), w.group(3), w.group(4), w.group(5), _zone(w.group(1) or home_label()), now()) if w else None
 
 
 def claim_state(c, procs, grace_min=CLAIM_GRACE_MIN):
@@ -4194,7 +4260,7 @@ def sweep_claims(path):
         if gone:
             with open(path + ".released", "a", encoding="utf-8") as f:
                 for c in gone:
-                    f.write(f"{fmt_berlin(now())} 完成标志 {c['done_flag']} 已在 ⇒ 删行：{c['line']}\n")
+                    f.write(f"{fmt_home(now())} 完成标志 {c['done_flag']} 已在 ⇒ 删行：{c['line']}\n")
         return gone
     finally:
         fcntl.flock(lk, fcntl.LOCK_UN)
@@ -4216,7 +4282,7 @@ def claim_alert(path, alert, msgs):
     try:
         with open(alert, "a", encoding="utf-8") as f:
             for m in msgs:
-                f.write(f"{fmt_berlin(now())} {m}\n")
+                f.write(f"{fmt_home(now())} {m}\n")
     except OSError as e:
         eprint(f"dingo-pack claim: could not write the alert file {alert}: {e}")
 
@@ -4246,7 +4312,7 @@ def claim_blockers(claims, who, cards, task, procs, grace):
 
 def stale_msg(c, path):
     box = os.path.splitext(os.path.basename(path))[0].replace("CLAIM_", "")
-    return (f"{box} CLAIM 疑似过期：{c['who']} 卡 {c['cards']} 预计 {fmt_berlin(c['until_t'])} 已过、"
+    return (f"{box} CLAIM 疑似过期：{c['who']} 卡 {c['cards']} 预计 {fmt_home(c['until_t'])} 已过、"
             f"卡上没有计算进程；问持有者删行（dingo 不删）")
 
 
@@ -4271,12 +4337,12 @@ def cmd_claim(args):
             print(json.dumps({"file": path, "now": now(), "gpu_procs": procs, "claims": rows}, ensure_ascii=False))
             return EXIT_OK
         for r in rows:
-            end = fmt_berlin(r["until_t"]) if r["until_t"] else "?"
+            end = fmt_home(r["until_t"]) if r["until_t"] else "?"
             print(f"  {r['who']:<22} 卡 {r['cards']:<6} 预计 {end:<16} {CLAIM_STATE_TEXT[r['state']]}")
         if not rows:
             print("  (nobody)")
         if any(r.get("legacy") for r in rows):
-            print("  (lines marked by an unlabelled HH:MM are read in this machine's zone; write 柏林 / box before the time)")
+            print(f"  (lines marked by an unlabelled HH:MM are read in this machine's zone; write {home_label()} or another time label before the time)")
         if procs is None:
             print("  (nvidia-smi not available: stale = by time only)")
         claim_alert(path, args.alert, [stale_msg(c, path) for c, r in zip(claims, rows) if r["state"] == "stale"])
@@ -4334,7 +4400,7 @@ def cmd_claim(args):
     for c, st, overlap in blockers:
         if st == "stale":
             print(f"🟡 stale: {c['line']}")
-            print(f"   预计 {fmt_berlin(c['until_t'])} + 宽限 {grace} min 已过、卡上没有计算进程：问持有者或聊天侧，⛔ 不擅自删")
+            print(f"   预计 {fmt_home(c['until_t'])} + 宽限 {grace} min 已过、卡上没有计算进程：问持有者或聊天侧，⛔ 不擅自删")
         elif overlap:
             print(f"⛔ in use{' (overdue, cards busy)' if st == 'overdue' else ''}: {c['line']}")
         else:
@@ -4358,18 +4424,18 @@ def cmd_claim(args):
         return EXIT_USAGE
     _, end = claim_window("预计 " + args.until, now())
     if end is None or end < now() - 60:
-        eprint(f"dingo-pack claim add: cannot read a future time in --until {args.until!r} (write e.g. '柏林 10-06 05:05')")
+        eprint(f"dingo-pack claim add: cannot read a future time in --until {args.until!r} (write e.g. '{home_label()} 10-06 05:05')")
         return EXIT_USAGE
     if args.done and (not os.path.isabs(args.done) or os.path.exists(args.done) or any(ch in args.done for ch in "*?[")):
         eprint(f"dingo-pack claim add: --done must be an absolute path that does not exist yet (no wildcards): {args.done}")
         return EXIT_USAGE
-    fields = [who, args.task, args.cards, "预计完成 " + fmt_berlin(end)]
+    fields = [who, args.task, args.cards, "预计完成 " + fmt_home(end)]
     if args.done:
         fields.append("完成标志 " + args.done)
     else:
         eprint("⚠️  no --done flag: remove the line yourself when the job ends (dingo-pack claim remove)")
     t_w = now()
-    fields.append("写于 " + fmt_berlin(t_w))
+    fields.append("写于 " + fmt_home(t_w))
     fields.append(f"epoch 预计={int(end)} 写于={int(t_w)}")
     line = CLAIM_SEP.join(fields)
     lk = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
@@ -6559,11 +6625,42 @@ def alert_line(msg):
     point a notifier at. An event in events.jsonl is a record; nobody reads it until something hangs."""
     try:
         with open(alerts_file(), "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%m-%d %H:%M', time.localtime(now()))} {msg}\n")
+            f.write(f"{alert_stamp(now())} {msg}\n")
             f.flush()
             os.fsync(f.fileno())
     except OSError as e:
         eprint(f"dingo-pack: could not write the alert file {alerts_file()}: {e}")
+
+
+def alert_stamp(t):
+    """An alert line's time: ISO 8601 with this machine's UTC offset (2026-12-09T20:03:17+01:00)."""
+    import datetime as dt
+    return dt.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+ALERT_ISO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2}))\s")
+ALERT_OLD = re.compile(r"(\d{2})-(\d{2}) (\d{2}):(\d{2})\s")
+
+
+def parse_alert_line(line, ref=None):
+    """(epoch, message) of an alert file line, or (None, line). New lines carry their offset; old ones
+    ('12-09 20:03 msg', before 0.5.9) were written in this machine's zone and are read so."""
+    import datetime as dt
+    line = (line or "").rstrip("\n")
+    m = ALERT_ISO.match(line)
+    if m:
+        try:
+            return dt.datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).timestamp(), line[m.end():]
+        except ValueError:
+            pass
+    m = ALERT_OLD.match(line)
+    if m:
+        t = _on(m.group(1), m.group(2), m.group(3), m.group(4), ref or now())
+        if t is not None:
+            if t > (ref or now()) + 86400:          # December's line read in January: last year
+                t = _on(m.group(1), m.group(2), m.group(3), m.group(4), (ref or now()) - 366 * 86400) or t
+            return t, line[m.end():]
+    return None, line
 
 
 def pileup_verdict_lines():
@@ -6575,8 +6672,44 @@ def pileup_verdict_lines():
     if not p or p["state"] not in STUCK_STATES:
         return []
     head = "RESTART WSL NEEDED" if ev.get("verdict") == "none" else "KERNEL STUCK"
-    return [f"{head}: pid {ev['root']} in D since {hhmm(ev.get('t'))} - {ev['verdict_text']}; "
-            f"do not run ps / pgrep; evidence {ev.get('path')}"]
+    n_d, groups, starters = pileup_counts(ev)
+    line = (f"{head}: pid {ev['root']} in D since {hhmm(ev.get('t'))}"
+            + (f", {n_d} processes in D" if n_d else "") + f" - {ev['verdict_text']}; "
+            f"do not run ps / pgrep; evidence {ev.get('path')}")
+    q = queue_head_text(groups, starters)
+    return [line + (f". Most of the queue: {q}" if q else "")]
+
+
+def pileup_counts(ev):
+    """(D total, {comm: n}, {starter: {n, cmd}}) for who's first line: the watch's last scan (status.json,
+    a plain file) while it is fresh, else what the evidence recorded when it was taken."""
+    st = read_json(os.path.join(watch_dir(), "status.json"), {}) or {}
+    if st.get("blocked_total") and now() - float(st.get("t") or 0) < 300:
+        return st["blocked_total"], st.get("blocked_groups") or {}, st.get("blocked_starters") or {}
+    info = read_json(os.path.join(ev.get("path") or "", "info.json"), {}) if ev.get("path") else {}
+    info = info or {}
+    return info.get("n_d") or 0, info.get("groups") or {}, info.get("starters") or {}
+
+
+STARTER_NAMES = (("ptyHost", "VS Code terminal"), ("vscode-server", "VS Code server"),
+                 ("cursor-server", "Cursor server"), ("tmux", "tmux"), ("cron", "cron"))
+
+
+def queue_head_text(groups, starters):
+    """'20 ps from VS Code terminal (MainThread(1084) [node bootstrap-fork --type=ptyHost])': the starter
+    with the most processes in D, named by what it is when its command line tells."""
+    if not starters:
+        return ""
+    k, v = max(starters.items(), key=lambda kv: (kv[1].get("n", 0) if isinstance(kv[1], dict) else kv[1]))
+    n = v.get("n", 0) if isinstance(v, dict) else v
+    cmd = (v.get("cmd") if isinstance(v, dict) else "") or ""
+    if not n:
+        return ""
+    comm = [c for c, m in (groups or {}).items() if m >= n]
+    what = f"{n} {comm[0]}" if len(comm) == 1 else f"{n}"
+    name = next((nm for key, nm in STARTER_NAMES if key in cmd), "")
+    who = k + (f" [{cmd}]" if cmd else "")
+    return f"{what} from {name} ({who})" if name else f"{what} from {who}"
 
 
 def stuck_watch_lines(rows=None):
@@ -7389,7 +7522,7 @@ def main(argv=None):
     q.add_argument("--who")
     q.add_argument("--task")
     q.add_argument("--cards")
-    q.add_argument("--until", help="expected end, e.g. '柏林 10-06 05:05'")
+    q.add_argument("--until", help="expected end, e.g. 'UTC 10-06 05:05' (a time label from config time_labels)")
     q.add_argument("--done", help="add: done flag (path or glob); once it exists the line is removed by the next claim command")
     q.add_argument("--grace", type=int, default=CLAIM_GRACE_MIN, help="minutes past the expected end before a line counts as stale")
     q.add_argument("--alert", help="append stale lines to this alert file (default: <claim dir>/runs/claim_stale_<box>.alert if runs/ exists)")

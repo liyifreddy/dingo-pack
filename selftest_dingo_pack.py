@@ -1576,7 +1576,7 @@ def t_claims(E):
     E.run("claim", "remove", "--file", f, "--who", "X-0101-ih")
     text = open(f).read()
     check("claim add / remove: one line per job, removing only the named session's lines",
-          "D-0101-dr · drawer · 3 · 预计完成 柏林" in text and "X-0101-ih" not in text and "W-0101-old" in text, text)
+          "D-0101-dr · drawer · 3 · 预计完成 UTC" in text and "X-0101-ih" not in text and "W-0101-old" in text, text)
     ep = re.search(r"epoch 预计=(\d+) 写于=(\d+)", text)
     check("claim add: the line carries its absolute end / written instants (any machine's zone reads them the same)",
           ep is not None and abs(int(ep.group(1)) - (time.time() + 7200)) < 120 and abs(int(ep.group(2)) - time.time()) < 120, text)
@@ -1803,6 +1803,112 @@ def t_zone_fallback(E):
     bad = [t0 + dt.timedelta(hours=i) for i in range(17520)
            if (t0 + dt.timedelta(hours=i)).astimezone(fz).replace(tzinfo=None) != (t0 + dt.timedelta(hours=i)).astimezone(zi).replace(tzinfo=None)]
     check("zone fallback: matches Europe/Berlin hour by hour over 2025-2026", not bad, str(bad[:4]))
+
+
+def _load_tool(E, name):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(name, E.tool)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def t_time_labels(E):
+    """Time labels come from the config (default UTC); the labels of older releases stay readable."""
+    mod = _load_tool(E, "dingo_pack_tl")
+    mod._LABELS_CACHE["v"] = ({**{k: v[1] for k, v in mod.LEGACY_LABELS.items()}, "UTC": "UTC"}, "UTC")
+    t = mod.fmt_home(1796852520)
+    check("time labels: default writes 'UTC MM-DD HH:MM'", t.startswith("UTC ") and t.endswith(":42"), t)
+    ref = 1796850000.0                               # 2026-12-09 ~21:00 UTC, Berlin = UTC+1
+    _, eta_new, w_new = mod.parse_status("【状态 UTC 19:30】跑着 · 预计 UTC 21:00 跑完", ref + 3600)
+    _, eta_old, w_old = mod.parse_status("【状态 柏林 20:30】跑着 · 预计 柏林 22:00 跑完", ref + 3600)
+    check("time labels: new UTC status line and old 柏林 one read the same instants",
+          w_new == w_old and eta_new == eta_old and w_new is not None and eta_new is not None, (w_new, w_old, eta_new, eta_old))
+    mod._LABELS_CACHE["v"] = ({**{k: v[1] for k, v in mod.LEGACY_LABELS.items()}, "UTC": "UTC", "HQ": "Europe/Berlin"}, "HQ")
+    _, eta_hq, w_hq = mod.parse_status("【状态 HQ 20:30】跑着 · 预计 HQ 22:00 跑完", ref + 3600)
+    check("time labels: a configured label (HQ = Europe/Berlin) reads like the legacy one",
+          w_hq == w_old and eta_hq == eta_old, (w_hq, w_old, eta_hq, eta_old))
+    _, _, w_any = mod.parse_status("【状态 柏林 20:30】跑着", ref + 3600)
+    check("time labels: with another label configured, old 柏林 status lines still read", w_any == w_old, (w_any, w_old))
+    check("time labels: written label is the configured one", mod.fmt_home(1796852520).startswith("HQ 12-09 "),
+          mod.fmt_home(1796852520))
+    c_new = mod.claim_window("A · x · 0 · 预计完成 HQ 12-09 23:00 · 写于 HQ 12-09 21:00", ref)
+    c_old = mod.claim_window("A · x · 0 · 预计完成 柏林 12-09 23:00 · 写于 柏林 12-09 21:00", ref)
+    check("time labels: claim lines in the configured and the legacy label give the same window", c_new == c_old and c_new[1], (c_new, c_old))
+    # through the config file, as a user sets it
+    cfg = E.path("config.json")
+    old = open(cfg).read() if os.path.exists(cfg) else None
+    with open(cfg, "w") as fh:
+        json.dump({"time_labels": {"HQ": "Europe/Berlin"}, "time_label": "HQ"}, fh)
+    f = E.path("CLAIM_gpu-tl.txt")
+    E.run("claim", "add", "--file", f, "--who", "L-0101-tl", "--task", "labels", "--cards", "1", "--until", "HQ 23:59")
+    text = open(f).read() if os.path.exists(f) else ""
+    if old is None:
+        os.remove(cfg)
+    else:
+        with open(cfg, "w") as fh:
+            fh.write(old)
+    check("time labels: claim add writes the config's label", "预计完成 HQ " in text and "写于 HQ " in text, text)
+
+
+def t_alert_stamp(E):
+    """alerts.log lines carry an ISO 8601 time with offset; lines in the old 'MM-DD HH:MM' form still read."""
+    mod = _load_tool(E, "dingo_pack_al")
+    s = mod.alert_stamp(1796852520)
+    check("alert stamp: ISO 8601 with offset", re.fullmatch(r"2026-12-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", s) is not None, s)
+    t, msg = mod.parse_alert_line(s + " D pile-up: 21 processes")
+    check("alert stamp: new line reads back to its instant", t == 1796852520 and msg == "D pile-up: 21 processes", (t, msg))
+    t2, msg2 = mod.parse_alert_line("2026-12-09T21:42:00Z x")
+    check("alert stamp: Z suffix reads as UTC", t2 == 1796852520 and msg2 == "x", t2)
+    loc = time.strftime("%m-%d %H:%M", time.localtime(1796852520))
+    t3, msg3 = mod.parse_alert_line(loc + " old line", ref=1796852520 + 600)
+    check("alert stamp: an old 'MM-DD HH:MM' line reads in this machine's zone", t3 == 1796852520 and msg3 == "old line", (t3, msg3))
+    check("alert stamp: other text is left as it is", mod.parse_alert_line("no time here") == (None, "no time here"))
+    wd = E.path("alerts_t")
+    os.makedirs(wd, exist_ok=True)
+    os.environ["DINGO_ALERT_TEST"] = "1"
+    real = mod.alerts_file
+    mod.alerts_file = lambda: os.path.join(wd, "alerts.log")
+    try:
+        mod.alert_line("hello")
+    finally:
+        mod.alerts_file = real
+    line = open(os.path.join(wd, "alerts.log")).read()
+    check("alert stamp: alert_line writes the ISO form", mod.parse_alert_line(line)[0] is not None and line.rstrip().endswith(" hello")
+          and "T" in line.split()[0], line)
+
+
+def t_pileup_line(E):
+    """who's KERNEL STUCK line: the number in D and who started most of the queue."""
+    mod = _load_tool(E, "dingo_pack_pl")
+    groups = {"ps": 20, "gh": 1}
+    starters = {"MainThread(1084)": {"n": 20, "cmd": "node bootstrap-fork --type=ptyHost"}, "git(474100)": {"n": 1, "cmd": "git"}}
+    q = mod.queue_head_text(groups, starters)
+    check("pile-up: queue head names '20 ps from VS Code terminal'", q.startswith("20 ps from VS Code terminal (MainThread(1084)"), q)
+    check("pile-up: no starters -> nothing", mod.queue_head_text({}, {}) == "")
+    q2 = mod.queue_head_text({"ps": 5, "pgrep": 5}, {"x(9)": {"n": 5, "cmd": "bash"}})
+    check("pile-up: unclear command -> count and starter only", q2 == "5 from x(9) [bash]", q2)
+    real_stat, real_read = mod.proc_stat, mod.read_json
+    ev = {"state": "done", "root": 474136, "t": time.time(), "path": "/ev", "verdict": "unsure", "verdict_text": "not sure"}
+    st = {"t": time.time(), "blocked_total": 21, "blocked_groups": groups, "blocked_starters": starters}
+    mod.proc_stat = lambda pid: {"state": "D"}
+    mod.read_json = lambda path, default=None: ev if path.endswith("last.json") else st if path.endswith("status.json") else default
+    try:
+        ls = mod.pileup_verdict_lines()
+        st["t"] = time.time() - 3600
+        mod.read_json = lambda path, default=None: (ev if path.endswith("last.json") else st if path.endswith("status.json")
+                                                     else {"n_d": 17, "groups": {"ps": 16}, "starters": {"M(1)": {"n": 16, "cmd": "ptyHost"}}}
+                                                     if path.endswith("info.json") else default)
+        ls2 = mod.pileup_verdict_lines()
+    finally:
+        mod.proc_stat, mod.read_json = real_stat, real_read
+    check("pile-up: who's first line carries the D total and the queue head",
+          ls and ls[0].startswith("KERNEL STUCK: pid 474136") and "21 processes in D" in ls[0]
+          and "Most of the queue: 20 ps from VS Code terminal" in ls[0], ls)
+    check("pile-up: stale watch status -> the evidence's counts",
+          ls2 and "17 processes in D" in ls2[0] and "16 ps from VS Code terminal" in ls2[0], ls2)
 
 
 def t_tasks(E):
@@ -2994,7 +3100,7 @@ def t_guard_exit_note(E):
           len(ex) == 1 and ex[0].get("signal") == "SIGTERM" and "SIGTERM" in (gj.get("exited") or ""),
           (rc, ex, gj))
 
-TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_deleted_cwd, t_probe_readonly, t_zone_fallback, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
+TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_deleted_cwd, t_probe_readonly, t_zone_fallback, t_time_labels, t_alert_stamp, t_pileup_line, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]

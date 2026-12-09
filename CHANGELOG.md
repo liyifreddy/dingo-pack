@@ -1,5 +1,12 @@
 # 更新记录 / Changelog
 
+## 0.5.9 · candidate
+
+- **Time labels come from the config.** Claim and status-line times no longer assume a city: config `time_labels` (`{"<label>": "<IANA zone>"}`) names the labels, `time_label` (or `DINGO_TIME_LABEL`) is the one dingo writes (`claim add`: `预计完成 <label> MM-DD HH:MM · 写于 <label> …`) and the one a status line is read in when it names it. Default `UTC`. Lines written with the earlier labels (`柏林`, `box`; `DINGO_BERLIN_TZ` / `DINGO_BOX_TZ`) are still read the same. To keep writing `柏林`: `{"time_labels": {"柏林": "Europe/Berlin"}, "time_label": "柏林"}`. The no-tz-database fallback covers UTC as well as the EU rule and UTC+8.
+- **`alerts.log` lines carry their zone.** Each line starts with ISO 8601 and the UTC offset (`2026-12-09T20:03:17+01:00 …`); `parse_alert_line` still reads the old `MM-DD HH:MM` lines, in this machine's zone.
+- **`who`'s KERNEL STUCK / RESTART WSL NEEDED line gives the number in D** (from the watch's last scan, else the evidence) **and who started most of the queue** (`Most of the queue: 20 ps from VS Code terminal (MainThread(1084) [node bootstrap-fork --type=ptyHost])`), to decide whether closing the VS Code terminal helps.
+- Self-test: `t_time_labels` (configured, default and legacy labels, status lines and claims; `claim add` through the config file), `t_alert_stamp`, `t_pileup_line`.
+
 ## 0.5.8 · 2026-12-09
 
 Documentation only: README install and status lines.

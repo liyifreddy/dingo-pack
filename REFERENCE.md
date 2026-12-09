@@ -53,13 +53,20 @@ lock. A job that fits may go ahead of one waiting for memory, at most 3 times
 Board (0.3): `board [--json] [--html PATH] [--watch S] [--stale-h H]`. Per session: name,
 state (self-report or guessed), box (`box\d+` in the status line), expected finish, flags,
 last activity, start time, status line. The write time of a status line is the first time
-within 20 characters after `Status` or 状态 (e.g. `Status 11-18 14:05: running`, `【状态 柏林 18:06】`;
+within 20 characters after `Status` or 状态 (e.g. `Status 11-18 14:05: running`, `【状态 UTC 18:06】`;
 `19:3x` = 19:30); otherwise when dingo-pack first saw it. The expected finish is the first
-time within 40 characters after 预计 / 约 … 完 / ETA / 跑完 / 完成于 (a `＝柏林 HH:MM` there
+time within 40 characters after 预计 / 约 … 完 / ETA / 跑完 / 完成于 (a `＝<label> HH:MM` there
 wins), or `HH:MM 前`; earlier than the write time means the next day. "ask now": expected
 finish passed and the session did not say done. "may have stopped": status line unchanged
 for `--stale-h` hours (default 3). Heading-style status lines (`## 状态行（…）`) take the
 next line as their text.
+
+Time labels (0.5.9): a word before a time names its zone (`UTC 18:06`, `预计完成 UTC 12-09 21:00`).
+Config `time_labels` (`{"<label>": "<IANA zone>"}`) adds labels; `time_label` (or `DINGO_TIME_LABEL`)
+is the one dingo writes in claims and reads a status line in when the line names it anywhere.
+Default `UTC`. The labels written before 0.5.9, `柏林` (`DINGO_BERLIN_TZ`, Europe/Berlin) and
+`box` (`DINGO_BOX_TZ`, Asia/Shanghai), are always read. To keep writing them:
+`{"time_labels": {"柏林": "Europe/Berlin"}, "time_label": "柏林"}`.
 
 Team routines (0.3, all deterministic, all optional):
 
@@ -69,7 +76,7 @@ Team routines (0.3, all deterministic, all optional):
 | `card new TITLE [--registry FILE] [--out FILE]` | Next free number = 1 + the highest `0-NNN` found in the registry file (only read) and in this machine's reservations; reserves it here and writes a skeleton (fixed block + ten items). Never overwrites a file. Project settings: `card_registry`, `card_number_regex`, `card_prefix`, `card_template`. |
 | `lint [--json]` | Findings: `name` (not `L[n]-MMDD-what`), `letter` (two of one letter alive), `stale` / `overdue` (from the board), `no-status` (project has a log pattern but no status line found). Each can be switched off: `"lint": {"letter": false}` in the config. Exit 1 if anything is found. |
 | `queue add --when C [--when C2] --to WHO --prompt TEXT` · `queue list` · `queue show ID [--clip]` · `queue sent ID` | Prompts waiting for conditions: `mark:NAME=done` (self-reported), `file:PATH`, `at:HH:MM`, `alive:NAME`, `gone:NAME`. `list` marks the ready ones; `show --clip` copies to the Windows clipboard; `sent` archives. Nothing is sent by dingo-pack. |
-| `claim list / check / add / wait / sweep / remove --file CLAIM_boxNN.txt` | The box occupancy file (run on the box: `python3 dingo-pack claim …`). dingo writes `who · task · cards · 预计完成 柏林 MM-DD HH:MM · 完成标志 PATH · 写于 柏林 MM-DD HH:MM` (`add --until … --done FLAG`) and also reads hand-written lines: cards from `GPU n` (`不占卡` = none), the end = the latest time after an end word (`预计`, `完`, `≈`, `ETA`), box times converted (`box` = Asia/Shanghai), `预计约 N h` after a `起` time. States: live · done (the flag exists: the next claim command on that box removes the line, into `<file>.released`) · overdue (past end + `--grace` 30 min, cards still computing: still blocks) · stale (past end + grace, no compute process on its cards: reported, written once to `runs/claim_stale_<box>.alert` for the box watchdog, never deleted) · open (no end found: blocks). `check` / `add`: exit 3 if a live line is in the way, 4 if only stale ones are (`--take-stale` treats them as free, only if your card says so). `wait`: removes done lines as their flags appear, waits for live ones, reports stale ones once (`--stop-on-stale`: exit 4), `--timeout` exit 75. `remove [--task T]`: the caller's lines only. |
+| `claim list / check / add / wait / sweep / remove --file CLAIM_boxNN.txt` | The box occupancy file (run on the box: `python3 dingo-pack claim …`). dingo writes `who · task · cards · 预计完成 <label> MM-DD HH:MM · 完成标志 PATH · 写于 <label> MM-DD HH:MM` (the config's `time_label`, default UTC) (`add --until … --done FLAG`) and also reads hand-written lines: cards from `GPU n` (`不占卡` = none), the end = the latest time after an end word (`预计`, `完`, `≈`, `ETA`), times after any time label converted (see Time labels), `预计约 N h` after a `起` time. States: live · done (the flag exists: the next claim command on that box removes the line, into `<file>.released`) · overdue (past end + `--grace` 30 min, cards still computing: still blocks) · stale (past end + grace, no compute process on its cards: reported, written once to `runs/claim_stale_<box>.alert` for the box watchdog, never deleted) · open (no end found: blocks). `check` / `add`: exit 3 if a live line is in the way, 4 if only stale ones are (`--take-stale` treats them as free, only if your card says so). `wait`: removes done lines as their flags appear, waits for live ones, reports stale ones once (`--stop-on-stale`: exit 4), `--timeout` exit 75. `remove [--task T]`: the caller's lines only. |
 
 Task manager and boxes (0.4; read only, no signals):
 
