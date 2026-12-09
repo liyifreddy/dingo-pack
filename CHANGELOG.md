@@ -1,6 +1,6 @@
 # 更新记录 / Changelog
 
-## 0.5.7 · candidate
+## 0.5.7 · 2026-12-09
 
 - **The guard replaces a watch stuck in the kernel.** When the watch on record (status / respawn pid) holds the lock in state D, the guard no longer waits for it or refuses because its command line cannot be read: it queues a SIGKILL (the process leaves when the kernel lets go), moves the lock file aside (`lock.stuck-<pid>-<time>`; the flock stays on the old inode), starts a new watch, records the old one in `watch/stuck.json`, writes one line to the alert file and a `watch-kernel-stuck` event, and takes the root-only evidence of the old watch itself (when `watch.evidence` is on). `who` says it on its first line (`WATCH STUCK IN THE KERNEL: pid N (wchan …) …, started pid M in its place`); `who --json` has `stuck_watches`. A D lock holder that is not the watch on record is still not touched.
 - **An alert file.** `watch.alert_file` (default `<watch dir>/alerts.log`) gets one line per alert that must reach a person: a stuck watch replaced by the guard, and a D pile-up when its evidence is taken. The place to point a notifier at.
