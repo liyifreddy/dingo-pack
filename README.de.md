@@ -394,6 +394,15 @@ python3 selftest_dingo_pack.py --mutants                 # each planted bug must
 
 Speichertests laufen auf einer simulierten Maschine, nie auf deinem echten Speicher.
 
+## Verwandte Werkzeuge
+
+Vier kleine Werkzeuge aus demselben Arbeitsablauf. Jedes funktioniert für sich allein.
+
+- [wombat-gate](https://github.com/liyifreddy/wombat-gate): reiht Git-Commits von Agenten ein, die sich einen Arbeitsbaum teilen; jeder Commit ist auf benannte Pfade beschränkt.
+- [dingo-pack](https://github.com/liyifreddy/dingo-pack) (dieses Repo): lässt schwere Jobs auf einer Maschine unter Speichergrenzen zu und meldet Prozesse, die im Kernel hängen.
+- [boobook-watch](https://github.com/liyifreddy/boobook-watch): hält unbeaufsichtigte GPU-Jobketten auf gemieteten Maschinen am Laufen und sagt Bescheid, wenn eine stehen bleibt.
+- [shepherd-dispatch](https://github.com/liyifreddy/shepherd-dispatch): führt mehrere CLI-Coding-Agenten in tmux von einem Operator-Agenten aus, mit Posteingang und Fortsetzen nach Neustarts.
+
 ## 📄 Lizenz
 
 MIT. Schwesterwerkzeug: [wombat-gate](https://github.com/liyifreddy/wombat-gate), eine Git-Commit-

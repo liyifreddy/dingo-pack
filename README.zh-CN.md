@@ -273,6 +273,15 @@ python3 selftest_dingo_pack.py --mutants              # 故意放回的每个 bu
 
 内存测试在一台模拟的机器上跑，不会真的占满你的内存。
 
+## 相关工具
+
+四个出自同一套工作流的小工具，每个都能单独用。
+
+- [wombat-gate](https://github.com/liyifreddy/wombat-gate)：让共用一个工作树的 agent 排队提交 Git，每次提交只含点名的路径。
+- [dingo-pack](https://github.com/liyifreddy/dingo-pack)（本仓）：在内存上限下给单机上的重活准入，并标出卡在内核里的进程。
+- [boobook-watch](https://github.com/liyifreddy/boobook-watch)：让租来的机器上无人看守的 GPU 任务链接着跑，停了会告诉你。
+- [shepherd-dispatch](https://github.com/liyifreddy/shepherd-dispatch)：由一个总务 agent 在 tmux 里带多个命令行编程 agent，有收件箱，重启后能续起。
+
 ## 📄 许可
 
 MIT。姊妹工具：[wombat-gate](https://github.com/liyifreddy/wombat-gate)，给共用一个仓库的 agent 排队提交。
