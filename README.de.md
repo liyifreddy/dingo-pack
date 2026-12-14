@@ -27,7 +27,7 @@ Rudelführer für ein Dutzend Coding-Agenten auf einer Maschine. Seine fünf Ker
    (abzüglich dessen, was laufenden Jobs zugesagt wurde, und einer Reserve); CPU-Slots = Kerne; nichts ist eine feste Zahl.
 3. **Aufsicht während des Laufs** – `watch` sieht jeden Prozess des Benutzers, auch solche, die nicht
    über dingo gestartet wurden: Es schlägt Alarm, pausiert (SIGSTOP) den Job, der die Maschine
-   herunterreißen würde, setzt ihn fort, wenn wieder Platz ist, und beendet erst am Rand; es meldet auch eine Session, deren
+   herunterreißen würde, setzt ihn fort, wenn wieder Platz ist, und beendet erst, wenn der Speicher fast erschöpft ist; es meldet auch eine Session, deren
    Statuszeile `running` sagt und sich seit 2 h nicht bewegt hat.
 4. **Wer läuft** – `who` / das Roster: Sessions, ihre Jobs, Speicher, Statuszeilen.
 5. **Wer nach einem Absturz verloren ging** – das Roster wird während der Arbeit gesichert (`save` / `mark`); `list`
@@ -84,7 +84,7 @@ python3 -m venv .venv-demo && .venv-demo/bin/python -m pip install .
 .venv-demo/bin/dingo-pack run --heavy --threads 1 --mem 64M -- python3 -c 'print("hello")'
 ```
 
-Erwartet wird bei beiden: `dingo-pack <Version>`; die Quell-Demo gibt zusätzlich `hello` aus
+Erwartet wird bei beiden: `dingo-pack <version>`; die Quell-Demo gibt zusätzlich `hello` aus
 (die Zulassung kann warten). Zustand und Locks müssen auf einer lokalen Platte liegen; lass `DINGO_HOME`
 auf dem Standardwert, außerhalb eines in WSL eingebundenen Laufwerks. `boxes`, `tokens`, die Adapter-Validierung
 und die Task-/Wait-Spalten sind enthalten; `dispatch` und der vollständige Drei-Tabellen-Abgleich
@@ -96,18 +96,18 @@ sind es nicht (dispatch ist Aufgabe von shepherd-dispatch). Siehe [CHANGELOG](CH
 | Plattform | Claude Code | Codex | OpenCode |
 |---|---|---|---|
 | Linux | ✅ nativer Ubuntu-24.04-Host (2026-12, Python 3.12): `doctor`, `who`, `run --heavy`, `watch --daemon` starten / stoppen, `stuck`; Schnell-Selbsttest 60/63 (3 Tests zum Ablauf von Belegungen setzen Berliner Zeit auf dem Host voraus); CI (Ubuntu, Python 3.8 / 3.12) grün; `run` hängt nicht vom Agenten ab | 🟡 ebenso | 🟡 ebenso |
-| WSL2 | ✅ seit 2026-11 täglich im Einsatz (Plugin-Hooks, `run --heavy`) | ✅ 2026-11: Codex-Sitzungen ließen ihre Testsuiten über `run --heavy` laufen; ein Codex-Stop-Hook ruft `dingo-pack save` auf | ✅ 2026-11: OpenCode-Sitzungen liefen in `dingo-pack session`, schwere Arbeit über `run` |
+| WSL2 | ✅ seit 2026-11 täglich im Einsatz (Plugin-Hooks, `run --heavy`) | ✅ 2026-11: Codex-Sessions ließen ihre Testsuiten über `run --heavy` laufen; ein Codex-Stop-Hook ruft `dingo-pack save` auf | ✅ 2026-11: OpenCode-Sessions liefen in `dingo-pack session`, schwere Arbeit über `run` |
 | macOS | 🟡 Suite in der CI grün (macOS, Python 3.12); kein echter Mac | 🟡 ebenso | 🟡 ebenso |
-| Natives Windows | ❌ benötigt `fcntl`, POSIX-Signale und Ressourcenlimits; getestet: klare Meldung, Exit 2 (natives Python 3.14 und CI-Job `windows-boundary`) | ❌ | ❌ |
+| Natives Windows | ❌ benötigt `fcntl`, POSIX-Signale und Ressourcenlimits; getestet: klare Meldung, Exit-Code 2 (natives Python 3.14 und CI-Job `windows-boundary`) | ❌ | ❌ |
 
-✅ getestet (Nachweis) · 🟡 abgeleitet (Begründung) · ❌ nicht unterstützt · ❔ nicht getestet. „CI“ bedeutet ein GitHub-Runner, kein echtes Gerät dieser Art.
+✅ getestet (Nachweis) · 🟡 abgeleitet (Begründung) · ❌ nicht unterstützt · ❔ nicht getestet. „CI“ bedeutet einen von GitHub gehosteten Runner, kein echtes Gerät dieser Art.
 
 Alle drei Agenten können auf einem unterstützten Host dieselbe `run`-Queue nutzen. Für das Einpacken eines
 Shell-Befehls ist kein toolspezifischer Hook nötig. Die Konfigurationsbeispiele unten sind manuelle
 Anweisungen, keine erzwingenden Hooks.
 
 - **Claude Code:** Die oben beschriebene Plugin-Installation liefert die Hooks; siehe [REFERENCE](REFERENCE.md)
-  für die manuelle Hook-Konfiguration. Der mitgelieferte `skills/dingo-pack/SKILL.md` liefert Anleitung.
+  für die manuelle Hook-Konfiguration. Die mitgelieferte Datei `skills/dingo-pack/SKILL.md` gibt dem Agenten Hinweise.
 - **Codex:** Füge die folgende Regel in die `AGENTS.md` des Projekts ein. Optional kopiere
   `skills/dingo-pack/SKILL.md` in diesem Projekt nach `.agents/skills/dingo-pack/SKILL.md`.
 - **OpenCode Go:** Wenn du OpenCode mit Go nutzt, schreibe dieselbe Regel in die `AGENTS.md` des Projekts.
@@ -136,7 +136,7 @@ Quellen: [Codex-Anweisungen](https://learn.chatgpt.com/docs/agent-configuration/
 
 Bei einem fehlgeschlagenen Job übernimmt die CLI dessen Exit-Status und gibt die konfigurierten Limits pro Prozess
 und für den Baum, den gemessenen RSS und das Exit-Signal aus. `SIGSEGV`/139 und `SIGKILL`/137 bei
-konfiguriertem Limit bedeuten **möglicherweise Speicherlimit erreicht**, nicht den Beweis für OOM. Ein Stopp
+konfiguriertem Limit bedeuten **möglicherweise Speicherlimit erreicht**, sind aber kein Beweis für OOM. Ein Stopp
 am Baum-Limit wird vom Supervisor bestätigt. Ein gewöhnlicher Exit-Code ungleich null lässt die Ursache offen;
 lies auch den `MemoryError`, den Parser-Fehler oder den Anwendungsfehler des Kindprozesses.
 
@@ -153,14 +153,14 @@ synthetisches CSV mit begrenztem Speicher, ohne Gigabytes in den RAM zu laden.
 
 ## 😩 Das Problem
 
-- 💥 **Schwere Jobs stauen sich.** Testläufe, Modell-Loads, Builds und Reviews aus mehreren
+- 💥 **Schwere Jobs stauen sich.** Testläufe, Modell-Ladevorgänge, Builds und Reviews aus mehreren
   Sessions starten gleichzeitig. In unserer 16-GB-WSL-VM belegten 13 Sessions schon 4,4 GB; dann beendete der
   Kernel einen 7,5–11 GB großen Python-Job, und die laufende Arbeit starb mit ihm.
 - 🪟 **WSL verliert seine Windows-Laufwerke.** Geht der Speicher aus, liefern `/mnt/c`, `/mnt/g`, … bis zum
   erneuten Einbinden I/O-Fehler – für alle Sessions gleichzeitig.
 - 👻 **Geschlossene Sessions hinterlassen laufende Prozesse.** Ihre python-, node- und MCP-Server fressen weiter
   Speicher, bis der nächste große Job die Maschine zum Kippen bringt.
-- 🧠 **Wer lief nach einem Absturz?** Unser Laptop ging mit 8 offenen Sessions down. Wir
+- 🧠 **Wer lief nach einem Absturz?** Unser Laptop stürzte mit 8 offenen Sessions ab. Wir
   haben die Liste aus dem Gedächtnis zusammengesetzt.
 
 ## ✨ Fünf Dinge
@@ -171,9 +171,9 @@ synthetisches CSV mit begrenztem Speicher, ohne Gigabytes in den RAM zu laden.
   über dingo-pack laufen alle vier durch.
 - ✅ 🚚 **Eine Spur für langsame Platten.** `run --io` gibt großen Kopiervorgängen, Archiven und Scans auf einem
   Netzwerk- oder 9p-Laufwerk eine eigene Queue (1 gleichzeitig), getrennt von CPU-Arbeit.
-- ✅ 📋 **Roster: wer läuft, wer ging verloren.** Sessions werden während der Arbeit vermerkt (`save`,
+- ✅ 📋 **Roster: wer läuft, wer verloren ging.** Sessions werden während der Arbeit vermerkt (`save`,
   `mark`); nach einem Absturz zeigt `list`, wer verloren ging, und `resume --via print` gibt den Befehl aus,
-  der jede fortsetzt. (Das Schließen in Massen mit `close-all` / `stow` und das Öffnen von Tabs werden
+  der jede Session fortsetzt. (Das Schließen in Massen mit `close-all` / `stow` und das Öffnen von Tabs werden
   nicht mehr gepflegt.)
 - ✅ 👻 **Ghosts und Hinweise für Sub-Agenten.** `ghosts` findet Prozesse, deren Session verschwunden ist.
   Der Hint-Hook sagt einem Agenten, bevor er Sub-Agenten oder schwere Befehle startet, wie viele
@@ -204,7 +204,7 @@ dingo-pack top                                            # memory by session
   und ähnliche für den Job und belegt N der CPU-Slots der Maschine (einer pro Kern). `doctor`
   und der Hint warnen, wenn die Last über 1,5 pro Kern liegt.
 - `--mem` ist deine beste Schätzung des Spitzenwerts. Das Baum-Limit (gemessen per PSS/RSS) beträgt standardmäßig
-  1,5 × diesen Wert; wird es überschritten, wird nur dein Job mit Exit 137 gestoppt, nicht die Maschine.
+  1,5 × diesen Wert; wird es überschritten, wird nur dein Job mit Exit-Code 137 gestoppt, nicht die Maschine.
   `--limit` fügt ein Limit auf den *Adressraum* eines einzelnen Prozesses hinzu (RLIMIT_DATA/AS) und ist standardmäßig
   aus: Allein `import numpy` mappt ~1,1 GB, während der RSS bei ~27 MB bleibt, sodass ein Limit auf die virtuelle Größe
   weit unterhalb der tatsächlichen Nutzung anspringt und sich als MemoryError im Kindprozess zeigt.
@@ -222,7 +222,7 @@ dingo-pack top                                            # memory by session
 ### Erzwingen (Claude Code)
 
 Mit `DINGO_ENFORCE=1` (oder `"hook": {"enforce": true}`) lehnt der Hint-Hook ab, statt
-nur zu hinweisen: Ein schwer wirkender Bash-Befehl (pytest, `python run_all.py`, Train-/Eval-/Export-/
+nur einen Hinweis zu geben: Ein schwer wirkender Bash-Befehl (pytest, `python run_all.py`, Train-/Eval-/Export-/
 Regress-Skripte, make, MinerU, ...; `bash -c`, `timeout`, `nohup`, `uv run`, `conda run` werden durchschaut, ebenso
 `bash -lc` und `env … bash -c`), der nicht unter `dingo-pack run` läuft, wird
 verweigert. Jeder Teil einer zusammengesetzten Zeile (`&&`, `;`, `|`, `$( )`, Here-Documents) wird einzeln
@@ -230,7 +230,7 @@ nach den Pfaden beurteilt, die er liest und schreibt; abgelehnt wird nur der bet
 welcher Teil, warum und wie man ihn ändert (in `dingo-pack run --heavy` / `--io` einpacken, abtrennen oder
 auf der lokalen Platte arbeiten). Mit `DINGO_LANG=zh` (oder einer `zh`-Locale) kommt der Text auf Chinesisch. Massenkopien, Archive, `find` ohne
 `-maxdepth` und `grep -r` / `rg` über einen großen Baum auf einem Netzwerk-/9p-Mount werden ebenfalls verweigert;
-`rg` / `grep -r` auf eine Datei oder ein kleines Verzeichnis gehen durch, ein einzelnes `cp` bekommt nur den Hinweis, und
+`rg` / `grep -r` auf eine Datei oder ein kleines Verzeichnis gehen durch, ein `cp` einer einzelnen Datei bekommt nur den Hinweis, und
 ein vorangestelltes `cd ~/x && …` wird berücksichtigt. Wie viel Speicher ein Inline-`python -c` braucht, wird nicht
 beurteilt: Das ist Sache von `--mem`, den Regeln und `watch`. Sub-Agenten und Review-Skills
 bekommen nur den Hinweis. Jeder Fehler im Hook lässt den Aufruf durch. Erweitere die Regeln unter
@@ -250,16 +250,16 @@ Der Guard hat keinen Supervisor über sich. Starte ihn jede Minute per cron oder
 wird als STALE angezeigt, sobald seine letzte Prüfung älter ist als max(3 x every, 5 min); eine Periode, die genau dieser Grenze entspricht (z. B. alle
 5 Minuten bei Standard 60), würde bei jedem Tick STALE anzeigen.
 
-Stürzt er ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
+Stürzt der Watch ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
 
 - `watch --daemon` führt den Watch unter einem kleinen Supervisor aus (`watch --respawn`). Stirbt der Watch,
   protokolliert der Supervisor ein `watch-crash`-Ereignis mit Exit-Code und Signal (`-11` / `139`
-  wird als SIGSEGV geschrieben) und startet ihn nach 2 s neu. Nach 5 Toden innerhalb von 10 min
+  wird als SIGSEGV geschrieben) und startet ihn nach 2 s neu. Nach 5 Abstürzen innerhalb von 10 min
   (`crash_max`, `crash_window`) schreibt er ein `crash-loop`-Ereignis und hört auf. Auch der Guard startet
   keinen Watch in einer Crash-Schleife neu: `who` / `watch status` sagen das. Sieh dir den Stack an, dann
   starte ihn von Hand mit `dingo-pack watch --daemon`. Der Guard kümmert sich um einen Watch, der hängt, ohne
   zu sterben, und um einen fehlenden Supervisor; `watch stop` stoppt beide.
-- Jeder Watch (und Guard) schreibt Pythons Fault-Handler nach `watch/fault.log`, mit einer Kopfzeile
+- Jeder Watch (und Guard) leitet die Ausgabe von Pythons Fault-Handler nach `watch/fault.log`, mit einer Kopfzeile
   pro Start (Zeit, Rolle, PID). Ein Segfault hinterlässt dort den Python-Stack jedes Threads. Ab 1 MB
   wird die Datei nach `fault.log.1` verschoben.
 - Ein TypeError, KeyError oder SystemError kann bei intaktem Interpreter nicht aus dem Scan-Code kommen.
@@ -281,7 +281,7 @@ Stürzt er ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
   setzt ihn fort (SIGCONT), sobald wieder Platz ist (höchstens zweimal pro Job, gezählt über Pausen und
   Watch-Neustarts hinweg; danach wartet er auf `watch resume`). Jeder Prozess wird direkt vor jedem Signal erneut geprüft (Startzeit,
   Besitzer), sodass eine wiederverwendete PID nie getroffen wird. Unter *kill* (max(1,2 GB, 4 %)) → er beendet den
-  größten Job und protokolliert wer, warum und den Befehl, um ihn neu zu starten. Bei einer Session über
+  größten Job und protokolliert, welcher Job es war, warum, und den Befehl, um ihn neu zu starten. Bei einer Session über
   ihrem `session --max` wird deren größter Job pausiert (nicht von selbst fortgesetzt).
 - Agent-Prozesse, Shells, tmux und systemd werden nie angefasst; Prozesse außerhalb jeder Session
   lösen nur Alarme aus, außer bei `"watch": {"unowned": "stop"}`. Schwellen: `"watch": {"warn",
@@ -291,13 +291,13 @@ Stürzt er ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
   v2 den Memory-Controller an den Benutzer delegiert hat; bei WSL2s Standard-cgroup-v1 hat das keine
   Wirkung, daher setzt `watch` das Limit durch.
 - Alle 5 min liest er außerdem die Statuszeile jeder aktiven Session (wie `board`): Eine, die `running` sagt
-  und sich 2 h lang nicht geändert hat (`"watch": {"stall_h": 2}`), wird zum Ereignis und zu einer `stalled:`-
-  Zeile in `who` / `board` mit Session, Dauer und Log. `waiting` / `blocked` / `done` /
+  und sich 2 h lang nicht geändert hat (`"watch": {"stall_h": 2}`), wird zum Ereignis und zu einer
+  `stalled:`-Zeile in `who` / `board` mit Session, Dauer und Log. `waiting` / `blocked` / `done` /
   `closed` bleiben unberührt. Die Standardzeile ist `Status: running - what it is doing`; andere
   Konventionen setzen `status_word_regex` und `stall_words` (siehe `examples/status-words-zh.json`).
 - Ein Prozess im Kernel-Zustand D wird erst nach `"watch": {"stuck_secs": 30}` Sekunden gemeldet; D auf einer
   Netzwerk-/9p-Platte (wchan-Präfixe in `"stuck_net_wchan"`) wird gezählt und erst nach `"stuck_net_secs"` (600) gemeldet.
-- `dingo-pack who --gate --need 4G` endet mit Exit 1, wenn für eine neue Session kein Platz ist oder ein Job
+- `dingo-pack who --gate --need 4G` endet mit Exit-Code 1, wenn für eine neue Session kein Platz ist oder ein Job
   noch pausiert ist (für Start-Skripte). `watch resume` funktioniert auch, wenn kein Watch läuft, und das
   Gate lässt dann den Nächsten hinein.
 
@@ -311,7 +311,7 @@ Stürzt er ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
 (Die Beschriftung im Bild ist englisch.)
 
 1. **Sichern** – Sessions werden während der Arbeit als Snapshot festgehalten.
-2. **Die Maschine geht down** – das Roster liegt bereits auf der Platte.
+2. **Die Maschine fällt aus** – das Roster liegt bereits auf der Platte.
 3. **Fortsetzen** – `list` zeigt, wer verloren ging; `resume` ruft sie zurück.
 
 <p align="center"><sub>Illustrationen mit Google Gemini erzeugt und vom Autor nachbearbeitet.</sub></p>
@@ -375,8 +375,8 @@ und WSL-Speichertipps stehen in der [Referenz](REFERENCE.md).
   nie einen Agent-Prozess.
 - Slots und Speicherzulassung gelten nur für über dingo-pack gestartete Jobs; alles andere wird
   nur von `watch` gesehen (und pausiert), und nur solange es läuft.
-- Der erzwingende Hook ist nur mit Claude Code getestet; für Codex / OpenCode sind es AGENTS.md-
-  Regeln plus `watch`.
+- Der erzwingende Hook ist nur mit Claude Code getestet; für Codex / OpenCode sind es
+  AGENTS.md-Regeln plus `watch`.
 - `watch` tastet alle 2 s ab: Eine schnellere Allokation kann trotzdem durchrutschen, und unter
   WSL2s cgroup v1 gibt es kein Kernel-Limit.
 - Slots werden ungefähr nach „wer zuerst kommt, mahlt zuerst“ vergeben (der Kernel entscheidet, wer zuerst aufwacht).
@@ -405,5 +405,5 @@ Vier kleine Werkzeuge aus demselben Arbeitsablauf. Jedes funktioniert für sich 
 
 ## 📄 Lizenz
 
-MIT. Schwesterwerkzeug: [wombat-gate](https://github.com/liyifreddy/wombat-gate), eine Git-Commit-
-Queue für Agenten, die sich ein Repo teilen.
+MIT. Schwesterwerkzeug: [wombat-gate](https://github.com/liyifreddy/wombat-gate), eine
+Git-Commit-Queue für Agenten, die sich ein Repo teilen.
