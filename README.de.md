@@ -103,7 +103,7 @@ sind es nicht (dispatch ist Aufgabe von shepherd-dispatch). Siehe [CHANGELOG](CH
 ✅ getestet (Nachweis) · 🟡 abgeleitet (Begründung) · ❌ nicht unterstützt · ❔ nicht getestet. „CI“ bedeutet einen von GitHub gehosteten Runner, kein echtes Gerät dieser Art.
 
 Alle drei Agenten können auf einem unterstützten Host dieselbe `run`-Queue nutzen. Für das Einpacken eines
-Shell-Befehls ist kein toolspezifischer Hook nötig. Die Konfigurationsbeispiele unten sind manuelle
+Shell-Befehls ist kein werkzeugspezifischer Hook nötig. Die Konfigurationsbeispiele unten sind manuelle
 Anweisungen, keine erzwingenden Hooks.
 
 - **Claude Code:** Die oben beschriebene Plugin-Installation liefert die Hooks; siehe [REFERENCE](REFERENCE.md)
