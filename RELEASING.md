@@ -21,6 +21,8 @@ No failed upload log exists yet. The environment protection remains enabled.
 3. GitHub Settings → Environments → `pypi` 核 required reviewer。保留人工审批。
    PyPI 上 environment 必须与工作流完全相同。PyPI 当前账号设置本次核查没有读取，需由维护者核实。
 4. 提交候选并完成独立核验后，先看 test workflow 结果；macOS/Windows 未绿不能写成已实测。
+   先推代码，等 test 工作流全部格子变绿，再推版本号提交、打 tag：版本号提交不和未经 CI 的代码改动一起推。
+   Push the code first and wait until every cell of the test workflow is green; only then push the version commit and tag.
    审核版本号后由授权发布者创建匹配的 release tag（当前为 `v0.4.2`）。
    新流程先构建、自测、检查元数据与清单，再进受保护的上传 job。
 5. 到对应 Actions run 点 Review deployments，核对 tag、提交和构建产物后，选择 `pypi` 并批准。

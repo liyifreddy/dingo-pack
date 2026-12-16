@@ -2241,7 +2241,9 @@ def t_kernel_stuck(E):
     lock = open(E.path("state", "watch", "lock"), "a+")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        r = E.run("watch", "status", env=env, timeout=30)
+        # the old scan must be from this boot, or it is read as the previous boot's (a watch "starting"):
+        # on a CI machine started minutes ago, 15 min back is before boot. Put the boot an hour earlier.
+        r = E.run("watch", "status", env=dict(env, DINGO_FAKE_BTIME=str(time.time() - 3600)), timeout=30)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
