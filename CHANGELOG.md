@@ -1,6 +1,6 @@
 # 更新记录 / Changelog
 
-## Unreleased
+## 0.5.10 · 2026-12-16
 
 - **Self-tests named by what they test.** `selftest_d091.py` → `selftest_drop_pileup_boot.py`, `d092` → `selftest_d_age_status_lines.py`, `d093` → `selftest_remount.py`, `d094` → `selftest_lone_lock_alarms.py`, `d100` → `selftest_shutdown_not_dropout.py`, `d103` → `selftest_watch_kernel_stuck.py`, `d109` → `selftest_pileup_holder_evidence.py`, `d110` → `selftest_pileup_verdict.py`, `d142` → `selftest_boot_watch_start.py`, `d143` → `selftest_guard_flags_boot_end.py`; older entries below keep the old names.
 - **The guard again leaves a D lock holder that is not the watch on record alone.** Since the running watch became the lock holder, the guard's "is this stuck process our watch?" check compared the holder with itself and queued SIGKILL for any process in D that held the lock. The pid on record now comes from `status.json` / `started.json` of this boot (and the supervisor's child) only. `selftest_watch_kernel_stuck.py` passes again.
