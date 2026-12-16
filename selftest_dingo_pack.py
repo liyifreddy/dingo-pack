@@ -2553,7 +2553,7 @@ def t_cleanup_race(E):
 
 
 def t_dstate_probes(E):
-    """开-088: reads that never return - the watch neither piles up threads / children nor re-reads,
+    """Reads that never return - the watch neither piles up threads / children nor re-reads,
     slows to slow_interval and back; `stuck` gives up on time and does not start a second reader."""
     r = subprocess.run([PY, os.path.join(HERE, "selftest_watch_dstate.py"), E.tool], capture_output=True,
                        text=True, timeout=180, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
@@ -2562,12 +2562,28 @@ def t_dstate_probes(E):
 
 
 def t_shutdown_not_dropout(E):
-    """开-100: every mount down at once (the system mount too) is the machine going down, not a dropped
+    """Every mount down at once (the system mount too) is the machine going down, not a dropped
     drive - no remount, no remount-failed; a new boot says how the last one ended."""
-    r = subprocess.run([PY, os.path.join(HERE, "selftest_d100.py"), E.tool], capture_output=True,
+    r = subprocess.run([PY, os.path.join(HERE, "selftest_shutdown_not_dropout.py"), E.tool], capture_output=True,
                        text=True, timeout=180, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
-    check("shutdown vs dropped drive: selftest_d100.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
+    check("shutdown vs dropped drive: selftest_shutdown_not_dropout.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
 
+
+def t_boot_watch_start(E):
+    """After a reboot the cron guard's watch comes back by itself; a watch still in its first scan
+    (status.json still the previous boot's pid and heartbeat) is "starting", not STUCK; stop signals only the
+    lock holder; a really stuck watch is still STUCK. Stand-ins in their own state directories."""
+    r = subprocess.run([PY, os.path.join(HERE, "selftest_boot_watch_start.py"), E.tool], capture_output=True,
+                       text=True, timeout=240, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
+    check("boot / first scan / stuck: selftest_boot_watch_start.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
+
+
+def t_guard_flags_boot_end(E):
+    """A bare 'watch guard' exits at once (--once / --loop unchanged); the previous-boot event says
+    kernel crash / normal shutdown / unknown. Own state directories."""
+    r = subprocess.run([PY, os.path.join(HERE, "selftest_guard_flags_boot_end.py"), E.tool], capture_output=True,
+                       text=True, timeout=240, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
+    check("guard flags / how the previous boot ended: selftest_guard_flags_boot_end.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
 
 def t_read_cache(E):
     """R2-P1-2: a timed-out read must never be dropped from the cache while its reader may still be
@@ -2745,7 +2761,7 @@ def t_guard_stale_text(E):
         with open(os.path.join(wd, name), "w") as f:
             json.dump(obj, f)
 
-    # 开-110: a fixed boot time a month back, so the result does not depend on how long this machine has
+    # a fixed boot time a month back, so the result does not depend on how long this machine has
     # been up (within 15 min of a real boot the 40 h old guard read as "before this machine started")
     E.env["DINGO_FAKE_BTIME"] = str(time.time() - 30 * 86400)
     put("guard.json", {"t": time.time() - 2400 * 60, "every": 120, "ok": True, "starts": 0, "pid": 999999})
@@ -2905,10 +2921,23 @@ def _watch_pid(E, not_pid=None):
     return _wait_for(get)
 
 
+def _nocore_env(E):
+    """Env for a test that SIGSEGVs a dingo-pack process on purpose: a sitecustomize that makes every
+    Python under it non-dumpable (prctl PR_SET_DUMPABLE 0), so the kernel writes no core - on WSL the
+    core_pattern pipe (/wsl-capture-crash) would leave a dump in Windows %TEMP%\\wsl-crashes, the directory
+    the watch reads after a boot. faulthandler is in-process and still writes its stack."""
+    d = E.path("nocore")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "sitecustomize.py"), "w") as f:
+        f.write("import ctypes\ntry:\n    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nexcept Exception:\n    pass\n")
+    pp = os.environ.get("PYTHONPATH")
+    return {"PYTHONPATH": d + (os.pathsep + pp if pp else "")}
+
+
 def t_watch_faulthandler(E):
     """once the watch died 119 times by SIGSEGV and left nothing but the
     exit code. `watch run` enables faulthandler into <watch dir>/fault.log, so a crash leaves a Python stack."""
-    p = E.popen("watch", "--interval", "0.2", "--scans", "500")
+    p = E.popen("watch", "--interval", "0.2", "--scans", "500", env=_nocore_env(E))
     try:
         pid = _watch_pid(E)
         time.sleep(0.5)
@@ -2936,7 +2965,7 @@ def t_watch_respawn(E):
     with open(E.path("config.json"), "w") as f:
         json.dump({"watch": {"crash_max": 3, "crash_window": 120, "respawn_delay": 0.2}}, f)
     events = E.path("state", "watch", "events.jsonl")
-    sup = E.popen("watch", "--respawn", "--interval", "0.2")
+    sup = E.popen("watch", "--respawn", "--interval", "0.2", env=_nocore_env(E))
     pids = []
     try:
         last = None
@@ -3084,7 +3113,7 @@ def t_stuck_heavy(E):
 def t_guard_exit_note(E):
     """the guard died silently (STALE for 9 days, nobody knew why).
     A guard that exits writes one log line with the reason or signal, and guard.json says so."""
-    p = E.popen("watch", "guard", "--every", "30")
+    p = E.popen("watch", "guard", "--loop", "--every", "30")
     try:
         _wait_for(lambda: os.path.exists(E.path("state", "watch", "guard.json")), timeout=30)
         time.sleep(0.5)
@@ -3100,13 +3129,13 @@ def t_guard_exit_note(E):
           len(ex) == 1 and ex[0].get("signal") == "SIGTERM" and "SIGTERM" in (gj.get("exited") or ""),
           (rc, ex, gj))
 
-TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_deleted_cwd, t_probe_readonly, t_zone_fallback, t_time_labels, t_alert_stamp, t_pileup_line, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_selflock_gate, t_watch_guard,
+TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_claim_review, t_boxes, t_probe_deleted_cwd, t_probe_readonly, t_zone_fallback, t_time_labels, t_alert_stamp, t_pileup_line, t_tasks, t_adapters, t_board, t_cpu, t_backfill, t_peak_commit, t_turnover, t_ghost_format, t_io_lane, t_who_json, t_overview_top, t_doctor, t_setup_missing, t_ghosts, t_stow, t_stow_race, t_shared_pages, t_grandchild, t_fallback_roster, t_hint, t_slots, t_fifo, t_kill_releases, t_exitcodes, t_fits, t_memory_pack, t_memory_liar, t_tree_limit, t_kernel_stuck, t_cleanup_race, t_read_cache, t_dstate_probes, t_shutdown_not_dropout, t_boot_watch_start, t_guard_flags_boot_end, t_selflock_gate, t_watch_guard,
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]
 TESTS += [t_watch_faulthandler, t_watch_respawn, t_watch_odd_errors, t_stuck_heavy, t_guard_exit_note]
 
-# Two tiers (开-094, 11-25: the whole suite once started ~22 000 processes in a minute on a WSL whose
+# Two tiers (11-25: the whole suite once started ~22 000 processes in a minute on a WSL whose
 # kernel already had 270 in D, the minute before it went down). The quick tier (the default, what
 # `wombat-gate integrate --check` runs) keeps the tests that start at most ~60 processes each, ~550 in
 # all, measured one by one with /proc/loadavg's last pid; --full adds the rest (guard --install, stow,
@@ -3116,7 +3145,7 @@ QUICK = {"t_claims", "t_claim_freeform", "t_claim_review", "t_probe_readonly", "
          "t_grandchild", "t_hint", "t_exitcodes", "t_fits", "t_memory_liar", "t_kernel_stuck",
          "t_cleanup_race", "t_read_cache", "t_selflock_gate", "t_local_state", "t_stuck_threshold",
          "t_hint_readonly", "t_guard_stale_text", "t_stall_last_line", "t_watch_faulthandler",
-         "t_watch_odd_errors"}
+         "t_watch_odd_errors", "t_boot_watch_start", "t_guard_flags_boot_end"}
 
 
 def run_all(base, tool, only=None, full=True):

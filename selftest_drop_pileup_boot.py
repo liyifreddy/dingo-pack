@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-091: what 11-21 .. 11-24 showed was missing.
+"""What 11-21 .. 11-24 showed was missing.
 
   - A Windows drive that dropped out under WSL (mount line still there, reads say "No such device"):
     `who` says so on its first line and `doctor` on its first check, each with the remount command
@@ -9,13 +9,13 @@
     starter's command line - read once, never for a process in D.
   - A status.json / guard.json left by the previous boot (the machine slept, WSL went with it)
     is said to be from before the restart, not "STUCK" / "STALE".
-  python3 selftest_d091.py [path/to/bin/dingo-pack]
+  python3 selftest_drop_pileup_boot.py [path/to/bin/dingo-pack]
 """
 import json, os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d091-")
+BASE = tempfile.mkdtemp(prefix="dingo-drop-pileup-boot-")
 res = []
 
 
@@ -27,7 +27,7 @@ def check(name, ok, detail=""):
 def env(**kw):
     e = {k: v for k, v in os.environ.items() if not k.startswith("DINGO_")}
     e.update(DINGO_HOME=os.path.join(BASE, "state"), DINGO_CONFIG=os.path.join(BASE, "config.json"),
-             DINGO_CLAUDE_HOME=os.path.join(BASE, "claude"), WSL_DISTRO_NAME="Ubuntu-24.04")
+             DINGO_CLAUDE_HOME=os.path.join(BASE, "claude"), WSL_DISTRO_NAME="Ubuntu")
     e.update(kw)
     return e
 
@@ -44,13 +44,13 @@ os.makedirs(G)
 os.makedirs(C)
 MOUNTS = os.path.join(BASE, "mounts")
 with open(MOUNTS, "w") as f:
-    f.write(f"C:\\134 {C} 9p rw,dirsync,noatime,aname=drvfs;path=C:\\;uid=1002;gid=1002;symlinkroot=/mnt/,"
+    f.write(f"C:\\134 {C} 9p rw,dirsync,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,"
             f"mmap,access=client,msize=65536,trans=fd,rfd=5,wfd=5 0 0\n")
-    f.write(f"G:\\134 {G} 9p rw,dirsync,noatime,aname=drvfs;path=G:\\;uid=1002;gid=1002;symlinkroot=/mnt/,"
+    f.write(f"G:\\134 {G} 9p rw,dirsync,noatime,aname=drvfs;path=G:\\;uid=1000;gid=1000;symlinkroot=/mnt/,"
             f"mmap,access=client,msize=65536,trans=fd,rfd=5,wfd=5 0 0\n")
     f.write("/dev/sdb / ext4 rw 0 0\n")
-WANT = (f"wsl.exe -d Ubuntu-24.04 -u root -- sh -c 'umount -l {G}; mount -t drvfs \"G:\\\\\" {G} "
-        f"-o dirsync,noatime,uid=1002,gid=1002'")
+WANT = (f"wsl.exe -d Ubuntu -u root -- sh -c 'umount -l {G}; mount -t drvfs \"G:\\\\\" {G} "
+        f"-o dirsync,noatime,uid=1000,gid=1000'")
 menv = dict(DINGO_FAKE_MOUNTS=MOUNTS, DINGO_FAKE_ENODEV=G, DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
             DINGO_PROBE_TIMEOUT_S="1")
 

@@ -225,11 +225,11 @@ def test_session_cap():
 # ---------------------------------------------------------------- D: cgroup detection on a fake v2 tree
 def test_cgroup_detect():
     d = tempfile.mkdtemp(prefix="cg-", dir=BASE)
-    os.makedirs(os.path.join(d, "user.slice/user-1002.slice/user@1002.service"))
+    os.makedirs(os.path.join(d, "user.slice/user-1000.slice/user@1000.service"))
     open(os.path.join(d, "cgroup.controllers"), "w").write("cpu io memory pids\n")
-    open(os.path.join(d, "user.slice/user-1002.slice/user@1002.service/cgroup.controllers"), "w").write("cpu memory pids\n")
+    open(os.path.join(d, "user.slice/user-1000.slice/user@1000.service/cgroup.controllers"), "w").write("cpu memory pids\n")
     pc = os.path.join(d, "proc_cgroup")
-    open(pc, "w").write("0::/user.slice/user-1002.slice/user@1002.service/app.slice/x.scope\n")
+    open(pc, "w").write("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n")
     env = dict(os.environ, DINGO_HOME=d, DINGO_FAKE_CGROUP_ROOT=d, DINGO_FAKE_PROC_CGROUP=pc)
     out = subprocess.run([sys.executable, TOOL, "session", "--max", "8G", "--dry-run", "--", "claude"], env=env,
                          capture_output=True, text=True).stdout

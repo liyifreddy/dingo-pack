@@ -52,7 +52,8 @@ def main():
         r = run(sys.executable, '-c', 'print("hello")')
         check(r.returncode == 0 and r.stdout.strip() == 'hello' and 'memory diagnostic' not in r.stderr,
               'success output and exit are preserved')
-        r = run(sys.executable, '-c', 'import os,signal; os.kill(os.getpid(),signal.SIGSEGV)')
+        # non-dumpable first: no core, so no WSL dump in Windows %TEMP%\\wsl-crashes (the watch reads it after a boot)
+        r = run(sys.executable, '-c', 'import ctypes,os,signal; ctypes.CDLL(None).prctl(4,0,0,0,0); os.kill(os.getpid(),signal.SIGSEGV)')
         check(r.returncode == 139 and 'SIGSEGV' in r.stderr and 'possible' in r.stderr and 'limit hit' in r.stderr,
               'real SIGSEGV returns 139 with cautious diagnosis')
         r = run(sys.executable, '-c', 'raise SystemExit(7)')

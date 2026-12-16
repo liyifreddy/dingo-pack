@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-100: the machine shutting down / going to sleep is not a dropped drive.
+"""The machine shutting down / going to sleep is not a dropped drive.
 
   - Every mount down in one round, the system mount too (the one holding .../System32 on PATH): one
     'shutdown-suspected' event, no remount tried, no remount-failed, nothing in remount.json.
@@ -9,13 +9,13 @@
     every mount was down ...', a BOOT line in who and an info line in doctor; a remount record from the
     previous boot is not shown in who.
   Fakes only: mounts, boot id and wsl.exe.
-  python3 selftest_d100.py [path/to/bin/dingo-pack]
+  python3 selftest_shutdown_not_dropout.py [path/to/bin/dingo-pack]
 """
 import json, os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d100-")
+BASE = tempfile.mkdtemp(prefix="dingo-shutdown-not-dropout-")
 FAKEBIN = os.path.join(BASE, "bin")
 os.makedirs(FAKEBIN)
 CALLS = os.path.join(BASE, "wsl-calls.jsonl")
@@ -47,7 +47,7 @@ os.makedirs(F)
 MOUNTS = os.path.join(BASE, "mounts")
 with open(MOUNTS, "w") as f:
     for letter, mp in (("C", C), ("G", G), ("F", F)):
-        f.write(f"{letter}:\\134 {mp} 9p rw,noatime,aname=drvfs;path={letter}:\\;uid=1002;gid=1002;"
+        f.write(f"{letter}:\\134 {mp} 9p rw,noatime,aname=drvfs;path={letter}:\\;uid=1000;gid=1000;"
                 f"symlinkroot=/mnt/,trans=fd,rfd=5,wfd=5 0 0\n")
 
 
@@ -69,8 +69,8 @@ def env(home, sys32=True, **kw):
         json.dump({"mounts": {"auto_remount": True}}, f)
     path = FAKEBIN + os.pathsep + (SYS32 + os.pathsep if sys32 else "") + e.get("PATH", "")
     e.update(DINGO_HOME=os.path.join(home, "state"), DINGO_CONFIG=cpath, DINGO_CLAUDE_HOME=os.path.join(home, "claude"),
-             WSL_DISTRO_NAME="Ubuntu-24.04", PATH=path, DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
-             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="d100-none", DINGO_FAKE_MOUNTS=MOUNTS,
+             WSL_DISTRO_NAME="Ubuntu", PATH=path, DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
+             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="shutdown-not-dropout-none", DINGO_FAKE_MOUNTS=MOUNTS,
              DINGO_FAKE_ENODEV_FILE=GONE, DINGO_FAKE_BOOT_ID_FILE=BOOT)
     e.update(kw)
     return e

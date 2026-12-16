@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-109: the D pile-up evidence also keeps what is needed to say whether a holder of the root's memory
+"""The D pile-up evidence also keeps what is needed to say whether a holder of the root's memory
 lock exists at all (12-01 13:25: a one-thread python3 stuck in brk -> __vma_start_write, no holder seen).
 
   - status counters of the root (Threads, context switches, RSS), read from /proc/<root>/status only
@@ -8,13 +8,13 @@ lock exists at all (12-01 13:25: a one-thread python3 stuck in brk -> __vma_star
   - which processes have a file of the root's /proc open (maps readers listed, environ/cmdline counted)
   - never reads the root's maps / smaps / map_files / cmdline / environ (they queue behind the writer)
   Fake /proc only, run as the current user with sh; no wsl.exe, no root. A handful of processes.
-  python3 selftest_d109.py [path/to/bin/dingo-pack]
+  python3 selftest_pileup_holder_evidence.py [path/to/bin/dingo-pack]
 """
 import importlib.machinery, importlib.util, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d109-")
+BASE = tempfile.mkdtemp(prefix="dingo-pileup-holder-evidence-")
 PROC = os.path.join(BASE, "proc")
 res = []
 
@@ -57,7 +57,7 @@ link(961, 25, f"/proc/{ROOT}/cmdline")
 link(500, 3, f"/proc/{ROOT}/maps")
 link(700, 0, "/dev/null")
 
-loader = importlib.machinery.SourceFileLoader("dingo_d109", TOOL)
+loader = importlib.machinery.SourceFileLoader("dingo_pileup_holder_evidence", TOOL)
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
 os.environ["DINGO_FAKE_PROC"] = PROC

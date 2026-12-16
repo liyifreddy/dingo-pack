@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-093: act on what 开-091 could only report.
+"""Act on what the drop-out checks could only report.
 
   - A Windows drive that dropped out under WSL ("No such device"; never a hung one) is remounted by
     the watch itself when mounts.auto_remount is on: as root without a password (wsl.exe -u root),
@@ -10,13 +10,13 @@
     <state>/evidence/; without root, the command to run by hand.
   - Heavy read / write on a network / 9p mount: listed in `who`, an event past mntio_alert_after.
   Fakes only: mounts, /proc and wsl.exe. Nothing is unmounted, nothing is put in D, no real root.
-  python3 selftest_d093.py [path/to/bin/dingo-pack]
+  python3 selftest_remount.py [path/to/bin/dingo-pack]
 """
 import json, os, stat, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d093-")
+BASE = tempfile.mkdtemp(prefix="dingo-remount-")
 FAKEBIN = os.path.join(BASE, "bin")
 os.makedirs(FAKEBIN)
 CALLS = os.path.join(BASE, "wsl-calls.jsonl")
@@ -75,9 +75,9 @@ def env(home, cfg=None, **kw):
     with open(cpath, "w") as f:
         json.dump(cfg or {}, f)
     e.update(DINGO_HOME=os.path.join(home, "state"), DINGO_CONFIG=cpath,
-             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu-24.04",
+             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu",
              PATH=FAKEBIN + os.pathsep + e.get("PATH", ""), DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
-             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="d093-none")
+             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="remount-none")
     e.update(kw)
     return e
 
@@ -112,9 +112,9 @@ os.mkfifo(H)
 MOUNTS = os.path.join(BASE, "mounts")
 with open(MOUNTS, "w") as f:
     for letter, mp in (("C", C), ("G", G), ("H", H)):
-        f.write(f"{letter}:\\134 {mp} 9p rw,dirsync,noatime,aname=drvfs;path={letter}:\\;uid=1002;gid=1002;"
+        f.write(f"{letter}:\\134 {mp} 9p rw,dirsync,noatime,aname=drvfs;path={letter}:\\;uid=1000;gid=1000;"
                 f"symlinkroot=/mnt/,mmap,access=client,msize=65536,trans=fd,rfd=5,wfd=5 0 0\n")
-INNER_G = f'umount -l {G}; mount -t drvfs "G:\\\\" {G} -o dirsync,noatime,uid=1002,gid=1002'
+INNER_G = f'umount -l {G}; mount -t drvfs "G:\\\\" {G} -o dirsync,noatime,uid=1000,gid=1000'
 ON = {"mounts": {"auto_remount": True}}
 
 
@@ -139,7 +139,7 @@ e1 = env(h1, ON, **menv)
 r = run(e1, "watch", "--once")
 cs = calls()
 check("on: one call, as root through wsl.exe -e (no second shell) with no password, the remount line built from the mount's options",
-      cs == [["-d", "Ubuntu-24.04", "-u", "root", "-e", "sh", "-c", INNER_G]], (cs, r.stderr[-400:]))
+      cs == [["-d", "Ubuntu", "-u", "root", "-e", "sh", "-c", INNER_G]], (cs, r.stderr[-400:]))
 check("the hung mount (no answer) is not remounted, the healthy one neither",
       not any(H in " ".join(c) or C + ";" in " ".join(c) for c in cs), cs)
 rec = rjson(os.path.join(h1, "state", "remount.json")).get(G, {})
@@ -174,7 +174,7 @@ check("at most 3 tries within 10 minutes: 4 scans, 3 calls, then gave-up", len(c
       (len(calls()), rec))
 fe = [x for x in events(h2) if x.get("kind") == "remount-failed"]
 check("each failed try is an event with the command to run by hand",
-      len(fe) == 3 and all("By hand: wsl.exe -d Ubuntu-24.04 -u root -- sh -c" in x["msg"] for x in fe)
+      len(fe) == 3 and all("By hand: wsl.exe -d Ubuntu -u root -- sh -c" in x["msg"] for x in fe)
       and "permission denied" in fe[-1]["msg"], [x.get("msg") for x in fe])
 r = run(e2, "who")
 lines = r.stdout.splitlines()
@@ -210,7 +210,7 @@ check("without a distro name (cron has none, none remembered) nothing is run and
 run(env(h4, ON, **dict(menv, DINGO_AUTO_REMOUNT="0")), "who")
 run(e4, "watch", "--once")
 check("... once a shell has run dingo-pack, the remembered distro is used (as from cron)",
-      calls() and calls()[-1][:2] == ["-d", "Ubuntu-24.04"], calls())
+      calls() and calls()[-1][:2] == ["-d", "Ubuntu"], calls())
 
 # ---------------------------------------------------------------- 2. D pile-up -> evidence once
 PROC = os.path.join(BASE, "proc")
@@ -275,7 +275,7 @@ r = run(e5, "watch", "--scans", "2", "--interval", "2")
 pt.join()
 cs = calls()
 inner = cs[0][-1] if cs else ""
-check("24 in D behind one: one root call", len(cs) == 1 and cs[0][:6] == ["-d", "Ubuntu-24.04", "-u", "root", "-e", "sh"],
+check("24 in D behind one: one root call", len(cs) == 1 and cs[0][:6] == ["-d", "Ubuntu", "-u", "root", "-e", "sh"],
       (cs, r.stderr[-400:]))
 check("... the root is the longest in D (49765), not the oldest process (curl 11783, in D later); stacks and wchan "
       "of the root, of the other non-ps one (curl) and of one queued (the newest ps, 50023), the stacks of all tasks in "
@@ -340,7 +340,7 @@ os.makedirs(os.path.join(P2, "self"))
 HOME = os.path.join(BASE, "home")
 os.makedirs(HOME)
 with open(os.path.join(BASE, "mounts2"), "w") as f:
-    f.write(f"G:\\134 {G} 9p rw,aname=drvfs;path=G:\\;uid=1002 0 0\n/dev/sdb / ext4 rw 0 0\n")
+    f.write(f"G:\\134 {G} 9p rw,aname=drvfs;path=G:\\;uid=1000 0 0\n/dev/sdb / ext4 rw 0 0\n")
 mk(P2, 7001, "mineru-kit", "S", 1, ["mineru-kit", "batch"], cwd=os.path.join(G, "Work", "papers"), io=0)
 mk(P2, 7002, "bash", "S", 1, ["bash"], cwd=G, io=0)                                   # on G, quiet
 mk(P2, 7003, "python3", "S", 1, ["python3", "train.py"], cwd=HOME, io=0)              # busy, but on ~/

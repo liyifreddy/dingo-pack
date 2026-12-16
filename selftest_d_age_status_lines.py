@@ -6,14 +6,14 @@
   - Status lines: the default reads '- Status: done', '[Status 14:05] running · x' as well as
     'Status: running'; examples/status-words-zh.json reads both its bracket form and the plain
     'label: word' form, with or without a leading '- ', and the later one in the log wins.
-  python3 selftest_d092.py [path/to/bin/dingo-pack]
+  python3 selftest_d_age_status_lines.py [path/to/bin/dingo-pack]
 """
 import json, os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
 ZH = os.path.join(HERE, "examples", "status-words-zh.json")
-BASE = tempfile.mkdtemp(prefix="dingo-d092-")
+BASE = tempfile.mkdtemp(prefix="dingo-d-age-status-lines-")
 res = []
 
 
@@ -32,7 +32,7 @@ def fake_pid(pid, state, comm, start_ticks):
     with open(os.path.join(d, "stat"), "w") as fh:
         fh.write(f"{pid} ({comm}) " + " ".join(f) + "\n")
     for n, v in (("wchan", "rwsem_down_write_slowpath"), ("syscall", "0 0 0"),
-                 ("environ", "DINGO_SCOPE_TAG=d092\0"), ("cmdline", comm + "\0"), ("status", "")):
+                 ("environ", "DINGO_SCOPE_TAG=d-age-status-lines\0"), ("cmdline", comm + "\0"), ("status", "")):
         with open(os.path.join(d, n), "w") as fh:
             fh.write(v)
 

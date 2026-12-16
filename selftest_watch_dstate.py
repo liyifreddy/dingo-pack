@@ -137,7 +137,7 @@ check("watch: >= 3 stuck reads slow it to 30 s and status.json says which pid it
       and "pid 4242" in th.get("msg", "") and "not reading" in th.get("msg", ""), a)
 sw = subprocess.run([sys.executable, "-c", LOAD +
                      "st = json.load(open(os.path.join(m.watch_dir(), 'status.json')))\n"
-                     "m.watch_running = lambda: (1, st)\n"
+                     "m.watch_running = lambda: (st['pid'], st)\n"
                      "m.now = lambda: st['t'] + 1\n"
                      "print('\\n'.join(m.watch_summary_lines()))", TOOL],
                     env=env, capture_output=True, text=True, timeout=30)

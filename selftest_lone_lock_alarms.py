@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-094: evidence from a lone memory-lock wait, alarms that survive a watch restart, doctor that sees
+"""Evidence from a lone memory-lock wait, alarms that survive a watch restart, doctor that sees
 hooks put by hand into a project's settings.
 
   - One process alone in D on rwsem_down_write_slowpath for watch.evidence_single_wait_secs: the same
@@ -9,13 +9,13 @@ hooks put by hand into a project's settings.
   - doctor: hooks in <project>/.claude/settings*.json of a project listed in ~/.claude.json count,
     run from any directory.
   Fakes only (a fake /proc and wsl.exe, as selftest_d093). Few processes: about 20 in all.
-  python3 selftest_d094.py [path/to/bin/dingo-pack]
+  python3 selftest_lone_lock_alarms.py [path/to/bin/dingo-pack]
 """
 import json, os, stat, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d094-")
+BASE = tempfile.mkdtemp(prefix="dingo-lone-lock-alarms-")
 FAKEBIN = os.path.join(BASE, "bin")
 os.makedirs(FAKEBIN)
 CALLS = os.path.join(BASE, "wsl-calls.jsonl")
@@ -74,9 +74,9 @@ def env(home, cfg=None, **kw):
     with open(cpath, "w") as f:
         json.dump(cfg or {}, f)
     e.update(DINGO_HOME=os.path.join(home, "state"), DINGO_CONFIG=cpath,
-             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu-24.04",
+             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu",
              PATH=FAKEBIN + os.pathsep + e.get("PATH", ""), DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
-             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="d094-none")
+             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="lone-lock-alarms-none")
     e.update(kw)
     return e
 

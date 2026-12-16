@@ -90,10 +90,10 @@ cases13 = [  # (command, expected with enforcement, cwd)
  ("echo 'ls -la' | bash", "silent", LOCAL),                            # E27 a light echoed script stays allowed
  ("echo $((a<<b))\npython3 train.py\nb", "deny", LOCAL),               # E28 a shift is not a here-document (was allowed)
  ('echo "$(date) python3 train.py"', "silent", LOCAL),                 # E29 quoted text around a light $(...) is data
- # 0.5.6 (开-079): each part judged on its own, by the paths it reads / writes, not by the cwd
+ # 0.5.6: each part judged on its own, by the paths it reads / writes, not by the cwd
  ("git show HEAD:selftest_hook.py | sha256sum", "silent", NET),        # F1 read-only git show | sha256sum (U16)
- (f"cp -r {LOCAL}/a {LOCAL}/b && ls {LOCAL}/b", "silent", NET),        # F2 local-disk cp while cwd is on 9p (开-037)
- (f"python3 - <<'EOF'\np = 'selftest_x.py'\nEOF\necho done >> {NET}/log.md", "silent", NET),  # F3 heredoc + log append (开-038)
+ (f"cp -r {LOCAL}/a {LOCAL}/b && ls {LOCAL}/b", "silent", NET),        # F2 local-disk cp while cwd is on 9p
+ (f"python3 - <<'EOF'\np = 'selftest_x.py'\nEOF\necho done >> {NET}/log.md", "silent", NET),  # F3 heredoc + log append
  (f"cd {LOCAL} && cp -r a b && echo ok", "silent", NET),               # F4 copy inside a compound line (决赛 11-20)
  (f"t $'cd x && echo \\'q\\''\nt 'cd {LOCAL} && cp -r a b'", "silent", NET),  # F5 $'..\'..' no longer flips the quoting
  (f"tar -cf {LOCAL}/x.tar -C {LOCAL} a | sha256sum", "silent", NET),   # F6 tar members are taken inside -C DIR
@@ -102,7 +102,7 @@ cases13 = [  # (command, expected with enforcement, cwd)
  (f"tar -cf {LOCAL}/x.tar -C {NET} big", "deny", LOCAL),               # F9 tar -C into the 9p disk: refused
  ("cat <<'EOF' | bash\npython3 train.py\nEOF", "deny", LOCAL),          # F10 heredoc | bash running heavy work (0.5.3)
  ("bash <<EOF\npytest -q\nEOF", "deny", LOCAL),                         # F11
- # 0.5.7 (开-101): a variable path is judged by what it holds, not by the cwd
+ # 0.5.7: a variable path is judged by what it holds, not by the cwd
  (f"C={LOCAL}/a; cp -a $C {LOCAL}/b", "silent", NET),                  # G1 assignment earlier on the line
  (f"export C={LOCAL}/a && cp -a ${{C}} {LOCAL}/b", "silent", NET),     # G2 export, ${C}
  (f"C={NET}/big; cp -a $C {LOCAL}/b", "deny", LOCAL),                  # G3 the variable holds a 9p tree: refused
@@ -110,7 +110,7 @@ cases13 = [  # (command, expected with enforcement, cwd)
  (f"cp -a $DINGO_T_NETSRC {LOCAL}/b", "deny", LOCAL),                  # G5 from the environment (9p)
  (f"cp -a $NOT_SET_ANYWHERE {LOCAL}/b", "silent", NET),                # G6 unknown: not refused on the cwd alone
  ("cp -a $NOT_SET_ANYWHERE copy", "deny", NET),                        # G7 ... but a known 9p target still counts
- # 0.5.7 (开-102): redirections are not path arguments; /dev/null is not on 9p
+ # 0.5.7: redirections are not path arguments; /dev/null is not on 9p
  (f"du -sh {LOCAL}/a 2>/dev/null", "silent", NET),                     # H1 `2>/dev/null`: no path "2" in the 9p cwd
  (f"cp -a {LOCAL}/a {LOCAL}/b >f 2>&1", "silent", NET),                # H2 `>f` / `2>&1`
  (f"cp -a {LOCAL}/a {LOCAL}/b &>/dev/null", "silent", NET),            # H3 `&>`
@@ -147,9 +147,9 @@ for cmd, cwd, want, nowant in (
          ["split them off"]),
         ("cat <<'EOF' | bash\npython3 train.py\nEOF", LOCAL, ["wrap the whole pipeline", "-- bash -c"], ["split them off"]),
         ("pytest -q && echo hi", LOCAL, ["split them off"], ["bash -c"]),
-        # 开-087: the refused part is shown as written (2>&1, not 2 '>&' 1)
+        # the refused part is shown as written (2>&1, not 2 '>&' 1)
         ("pytest -q 2>&1 | tail -5", LOCAL, ["refused this part: pytest -q 2>&1\n", "-- pytest -q 2>&1`"], ["'>&'"]),
-        # 开-087: after a heredoc ends, the next lines are parts of the line again
+        # after a heredoc ends, the next lines are parts of the line again
         ("cat <<'EOF' >notes.txt\npytest here is text\nEOF\npytest -q", LOCAL,
          ["refused this part: pytest -q\n", "split them off"], ["bash -c", "here is text"]),
         ("cat <<EOF >f\nx\nEOF\necho a; pytest -q", LOCAL, ["refused this part: pytest -q\n", "split them off"], ["bash -c"])):

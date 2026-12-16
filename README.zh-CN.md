@@ -182,7 +182,9 @@ dingo-pack watch resume 12345      # 接着跑被挂起的那件（或 all）
 dingo-pack session --name worker-a --max 8G -- claude ...   # 起一个带名字、带上限的会话
 ```
 
-guard 自己没有上级盯着。建议用 cron 或 systemd 定时器每分钟跑一次，看门狗死了才有人重起：`* * * * * ~/.local/bin/dingo-pack watch guard --once --every 60`。`--every` 要写真实周期：guard 上次检查早于 max(3 × every, 5 分钟) 就显示 STALE，周期正好等于这条线（比如每 5 分钟、不带 `--every`）每到整点都会闪一下 STALE。
+guard 自己没有上级盯着。建议用 cron 或 systemd 定时器每分钟跑一次，看门狗死了才有人重起：`* * * * * ~/.local/bin/dingo-pack watch guard --once --every 60`。`--every` 要写真实周期：guard 上次检查早于 max(3 × every, 5 分钟) 就显示 STALE，周期正好等于这条线（比如每 5 分钟、不带 `--every`）每到整点都会闪一下 STALE。不带 `--once` 也不带 `--loop` 的 `watch guard` 只打一行指路（cron 用 `--once`，看状态用 `watch status`）就退出，退出码 2；要在前台一直盯着就写 `watch guard --loop --every 60`。
+
+重启后不用人管：开机后 guard 第一次被 cron 跑起来就把 watch 拉起。第一轮扫描写出来之前，`watch status` / `who` 显示 `watch: starting (pid N, started S s ago …)`，pid 是真正拿着锁的进程，不是上一次开机留下的。STUCK 只指本次开机的 watch 超过 max(3 × interval, 2 分钟) 没扫描，或第一轮在这段时间里没扫完。`who` / `watch status` 的 `BOOT` 行还写上一次开机怎么结束的，读 `journalctl -b -1` 的末尾：内核崩溃（时间和 `kernel BUG` / `Kernel panic` / `Oops` 那一行；WSL 上再加 `%TEMP%\wsl-crashes\` 里那段时间附近的转储文件名）、正常关机，或不知道（日志读不到，或两种行都没有）。
 
 watch 崩了会留下记录，自己重起，连着崩就停：
 

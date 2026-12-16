@@ -248,7 +248,17 @@ dingo-pack session --name X --max 8G -- claude ...   # an agent session with a n
 The guard has no supervisor above it. Run it from cron or a systemd timer every minute, so a dead watchdog is started again:
 `* * * * * ~/.local/bin/dingo-pack watch guard --once --every 60`. `--every` must match the real period: the guard is
 shown STALE once its last check is older than max(3 x every, 5 min), and a period equal to that line (e.g. every
-5 minutes with the default 60) would show STALE at every tick.
+5 minutes with the default 60) would show STALE at every tick. `watch guard` with neither `--once` nor `--loop`
+prints where to go (`--once` from cron, `watch status` for the state) and exits 2; a guard that keeps checking in the
+foreground is `watch guard --loop --every 60`.
+
+After a reboot nothing needs doing by hand: the first cron run of the guard starts the watch. Until its first
+scan is in, `watch status` / `who` say `watch: starting (pid N, started S s ago …)`, naming the process that holds
+the lock, not the previous boot's pid; STUCK means the watch of this boot has not scanned for max(3 x interval,
+2 min), or never finished its first scan in that time. The `BOOT` line in `who` / `watch status` also says how the
+previous boot ended, read from the end of `journalctl -b -1`: a kernel crash (time and the `kernel BUG` / `Kernel panic`
+/ `Oops` line; on WSL also the names of `%TEMP%\wsl-crashes\` dumps from around then), a normal shutdown, or unknown
+(journal not readable, or neither kind of line).
 
 When it crashes, it says so and restarts by itself, up to a point:
 

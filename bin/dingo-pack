@@ -2446,6 +2446,99 @@ def boot_id():
         return None
 
 
+PREV_BOOT_CRASH_RE = re.compile(r"kernel BUG|Kernel panic|\bOops\b|general protection fault|BUG: unable to handle|"
+                                r"watchdog: BUG: soft lockup|Unable to handle kernel")
+PREV_BOOT_SHUTDOWN_RE = re.compile(r"systemd-shutdown|Reached target .*(Power-Off|Shutdown|Reboot|Halt)|"
+                                   r"reboot: (Power down|Restarting)|System is (powering down|rebooting)|"
+                                   r"Journal stopped|Stopped target .*Multi-User|Received SIGTERM from PID 1")
+
+
+def previous_boot_journal():
+    """The last lines of the previous boot's journal ('journalctl -b -1 -o short-unix'), or None when it
+    cannot be read (no persistent journal, no journalctl, timeout). DINGO_FAKE_PREV_JOURNAL names a file
+    to read instead (tests); a missing file reads as None."""
+    fake = os.environ.get("DINGO_FAKE_PREV_JOURNAL")
+    if fake is not None:
+        try:
+            with open(fake, encoding="utf-8", errors="replace") as f:
+                return f.read().splitlines()[-300:]
+        except OSError:
+            return None
+    try:
+        r = subprocess.run(["journalctl", "-b", "-1", "-n", "300", "--no-pager", "-o", "short-unix"],
+                           capture_output=True, text=True, timeout=5, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [x for x in r.stdout.splitlines() if x.strip() and not x.startswith("--")]
+    return lines if r.returncode == 0 and lines else None
+
+
+def wsl_crash_dumps(t, within=900):
+    """Names (only) of Windows-side WSL crash dumps (%TEMP%\\wsl-crashes: wsl-crash-<epoch>-....dmp, kernel-panic-<epoch>-{guid}.txt) within
+    'within' s of t. DINGO_WSL_CRASH_DIRS (os.pathsep-separated) names the directories (tests)."""
+    if not is_wsl() or not t:
+        return []
+    dirs = os.environ.get("DINGO_WSL_CRASH_DIRS")
+    try:
+        if dirs is not None:
+            names = [n for d in dirs.split(os.pathsep) if d and os.path.isdir(d) for n in os.listdir(d)]
+        else:      # bounded: /mnt/c can hang
+            r = subprocess.run(["sh", "-c", "ls -1 /mnt/c/Users/*/AppData/Local/Temp/wsl-crashes/ 2>/dev/null"],
+                               capture_output=True, text=True, timeout=5, errors="replace")
+            names = r.stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for n in names:
+        m = re.match(r"(?:wsl-crash|kernel-panic)-(\d{9,11})-", n)
+        if m and abs(int(m.group(1)) - float(t)) <= within:
+            out.append(n)
+    return sorted(set(out))[:5]
+
+
+def previous_boot_end(last_scan=None):
+    """How the previous boot ended, from the end of its journal: {"end": "kernel-crash" | "shutdown" |
+    "unknown", "t", "lines", "dumps", "text"}. Never guesses: no crash and no shutdown lines -> unknown."""
+    lines = previous_boot_journal()
+    if lines is None:
+        return {"end": "unknown", "text": "how it ended: unknown (the previous boot's journal could not be read)"}
+
+    def stamp(x):
+        try:
+            return float(x.split(None, 1)[0])
+        except (ValueError, IndexError):
+            return None
+
+    def body(x):
+        p = x.split(None, 1)
+        return (p[1] if len(p) > 1 and stamp(x) is not None else x).strip()[:160]
+    # what happened last decides: a non-fatal Oops / soft lockup followed by a normal shutdown is a shutdown
+    crash_i = max((i for i, x in enumerate(lines) if PREV_BOOT_CRASH_RE.search(x)), default=-1)
+    down_i = max((i for i, x in enumerate(lines) if PREV_BOOT_SHUTDOWN_RE.search(x)), default=-1)
+    if crash_i > down_i:
+        # the first crash line of the last run of them (the report the machine went down with)
+        i = crash_i
+        while i > 0 and i - 1 > down_i and (PREV_BOOT_CRASH_RE.search(lines[i - 1]) or "cut here" in lines[i - 1]):
+            i -= 1
+        while i < crash_i and not PREV_BOOT_CRASH_RE.search(lines[i]):
+            i += 1
+        x = lines[i]
+        got = [body(x)]
+        t = stamp(x)
+        dumps = wsl_crash_dumps(t or last_scan)
+        text = (f"ended with a kernel crash at {hhmm(t) if t else '?'}: " + " | ".join(got)
+                + (f" (WSL crash dumps near then: {', '.join(dumps)})" if dumps else ""))
+        return {"end": "kernel-crash", "t": t, "lines": got, "dumps": dumps, "text": text}
+    if down_i >= 0:
+        x = lines[down_i]
+        t = stamp(x)
+        earlier = (f"; a kernel error before it at {hhmm(stamp(lines[crash_i])) if stamp(lines[crash_i]) else '?'}: "
+                   f"{body(lines[crash_i])[:100]}") if crash_i >= 0 else ""
+        return {"end": "shutdown", "t": t, "lines": [body(x)],
+                "text": f"ended with a normal shutdown ({hhmm(t) if t else '?'}: {body(x)[:100]}){earlier}"}
+    return {"end": "unknown", "text": "how it ended: unknown (no crash or shutdown lines at the end of its journal)"}
+
+
 def boot_track(rows=None, note=None, t=None):
     """Kept in boot.json each mount scan: this boot's id, when it started, the last scan and whether that
     round had the whole machine down. The first scan of a new boot writes one 'previous-boot' event:
@@ -2464,11 +2557,17 @@ def boot_track(rows=None, note=None, t=None):
         msg = (f"previous boot from {hhmm(old.get('since'))}, went down around {hhmm(old.get('last_scan'))} "
                f"(last scan); " + ("every mount was down in the round before = looks like a shutdown / sleep, "
                                    "not a dropped drive" if down else "the mounts answered until then"))
+        try:
+            end = previous_boot_end(old.get("last_scan"))
+        except Exception as e:               # noqa: BLE001 - never stop the scan for this
+            end = {"end": "unknown", "text": f"how it ended: unknown ({e!r})"[:200]}
+        msg = f"{msg}; {end['text']}"
         old = {"previous": {"since": old.get("since"), "last_scan": old.get("last_scan"),
-                            "shutdown": down, "msg": msg}, "system_mount": old.get("system_mount")}
+                            "shutdown": down, "msg": msg, "end": end}, "system_mount": old.get("system_mount")}
         if note:
             note("previous-boot", shutdown=down, since=old["previous"]["since"],
-                 last_scan=old["previous"]["last_scan"], msg=msg)
+                 last_scan=old["previous"]["last_scan"], msg=msg, end=end.get("end"),
+                 end_t=end.get("t"), end_lines=end.get("lines"), dumps=end.get("dumps"))
     rec = dict(old, boot_id=bid, since=old.get("since") if old.get("boot_id") == bid else boot_time(),
                last_scan=t)
     if rows is not None:
@@ -6449,20 +6548,84 @@ def before_boot(t, within=900.0):
     return bool(t and bt and float(t) < bt and now() - bt < within)
 
 
+def started_file():
+    return os.path.join(state_dir(), "watch", "started.json")
+
+
 def watch_running():
-    """(pid, status) of a live watch, else (None, last status)."""
+    """(pid, status) of a live watch, else (None, last status).
+
+    The pid is the process that holds the lock (/proc/locks), not the pid in status.json: right after a
+    reboot the guard's new watch holds the lock while status.json still names the previous boot's watch
+    (12-15 09:24: "STUCK? running (pid 1905)", 1905 being the watch of the boot before; the lock was held
+    by the new pid 1318, 30 s into its first scan). Without /proc/locks: started.json, then status.json."""
     wd = os.path.join(state_dir(), "watch")          # look only: do not create it
     st = read_json(os.path.join(wd, "status.json"), {}) or {}
-    pid = st.get("pid")
+    lockp = os.path.join(wd, "lock")
     try:
-        with open(os.path.join(wd, "lock")) as f:
+        with open(lockp) as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(f, fcntl.LOCK_UN)
             return None, st                  # nobody holds the lock: not running
     except BlockingIOError:
-        return pid, st
+        pass
     except OSError:
         return None, st
+    holder = find_lock_holder(lockp)
+    if holder:
+        return holder, st
+    bt = boot_time() or 0
+    sf = read_json(os.path.join(wd, "started.json"), {}) or {}
+    for rec in (sf, st):
+        p = rec.get("pid")
+        if p and float(rec.get("t") or 0) >= bt and pid_alive(int(p)):
+            return int(p), st
+    return st.get("pid"), st
+
+
+def watch_scan_age(pid, st, t=None):
+    """(seconds since the running watch `pid` last showed life, phase, since when). Phase 'foreign': the
+    lock holder is not a dingo-pack watch; the age is that of the last scan on record.
+
+    'scanning': status.json is this watch's own (same pid, written in this boot); the age is that of its
+    last scan. 'starting': the watch that holds the lock has not written a scan yet (status.json is from
+    another process, e.g. the previous boot's watch); the age counts from its own start (started.json,
+    else its process start time), so a watch 30 s into its first scan is not "565 min" old."""
+    t = now() if t is None else t
+    st = st or {}
+    bt = boot_time() or 0
+    st_t = float(st.get("t") or 0)
+    try:
+        same = bool(pid) and int(st.get("pid") or 0) == int(pid)
+    except (TypeError, ValueError):
+        same = False
+    if same and st_t >= bt:
+        return t - st_t, "scanning", st_t
+    if pid:
+        ps = proc_stat(int(pid))
+        if ps and ps["state"] not in STUCK_STATES and not watch_identity(int(pid))[0]:
+            # the lock is held by something that is not a watch at all: no start-up grace, judged by the
+            # last scan on record as before (the guard then says who holds it instead of "restoring" it)
+            return t - st_t, "foreign", st_t
+    since = None
+    sf = read_json(started_file(), {}) or {}
+    try:
+        if pid and int(sf.get("pid") or 0) == int(pid) and float(sf.get("t") or 0) >= bt:
+            since = float(sf["t"])
+    except (TypeError, ValueError):
+        since = None
+    if since is None and pid:
+        ticks = proc_start(int(pid))
+        if ticks is not None and bt:
+            since = bt + int(ticks) / CLK
+    if since is None:
+        since = max(bt, st_t) or t
+    return max(0.0, t - since), "starting", since
+
+
+def watch_stale_limit(st):
+    """How old the last sign of life may be before the watch counts as stuck: 3 intervals, at least 2 min."""
+    return max(3 * float((st or {}).get("interval") or 2), 120)
 
 
 def still_paused(st):
@@ -6561,7 +6724,12 @@ def guard_restart(stale_pid, old_t, timeout=20.0):
     if holder and hst and hst["state"] in STUCK_STATES:
         # Stuck in the kernel: it cannot die and will never let go of the lock, and its command line
         # cannot be read to identify it. The pid on record says whether it is our watch.
-        known = {int(x) for x in (stale_pid, rs.get("child")) if x}
+        # The pid on record comes from the watch's own files, never from the lock: since watch_running()
+        # names the lock holder, stale_pid would be the holder itself and every D holder would pass.
+        bt = boot_time() or 0
+        recs = [read_json(os.path.join(watch_dir(), n), {}) or {} for n in ("status.json", "started.json")]
+        known = {int(r["pid"]) for r in recs if r.get("pid") and float(r.get("t") or 0) >= bt}
+        known |= {int(x) for x in (rs.get("child"),) if x}
         if int(holder) not in known:
             return False, (f"the watch lock is held by pid {holder} ({hst['comm']}), which is stuck in the kernel "
                            f"(state D) and is not the watch on record; not touching it")
@@ -6604,12 +6772,21 @@ def guard_start_watch(old_t, timeout):
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"could not start watch: {e}", None
     end = now() + timeout
+    pid2 = None
     while now() < end:
         pid2, st2 = watch_running()
-        if pid2 and float(st2.get("t") or 0) > float(old_t or 0):
+        if pid2 and float(st2.get("t") or 0) > float(old_t or 0) and watch_scan_age(pid2, st2)[1] == "scanning":
             return True, f"new watch pid {pid2} is scanning", pid2
         time.sleep(0.5)
-    return False, f"a watch was started but no fresh scan appeared within {timeout:.0f} s", None
+    pid2, st2 = watch_running()
+    if pid2:
+        # 12-15 09:24: right after boot the first scan took over 30 s; this was logged as a failure and
+        # `watch status` showed "could not restore the watch" for a watch that came up on its own. A new
+        # watch that holds the lock and is still in its first scan is started; the next check looks again
+        # (and replaces it if it never gets past the first scan).
+        return True, (f"started watch pid {pid2}; its first scan is still running after {timeout:.0f} s "
+                      f"(the next check looks again)"), pid2
+    return False, f"a watch was started but did not take the lock within {timeout:.0f} s", None
 
 
 def stuck_watch_file():
@@ -6786,24 +6963,39 @@ def guard_stale_text(g_age, every, pid, st):
     head = (f"guard: STALE - the guard itself has not checked for {g_age / 60:.1f} min (every {every:g} s): "
             f"it is not running and nobody restarts it")
     if pid:
-        age = now() - float((st or {}).get("t") or 0)
-        interval = float((st or {}).get("interval") or 2)
-        if age > max(3 * interval, 120):
-            return (f"{head}. The watch itself is STUCK too (pid {pid}, last scan {age / 60:.1f} min ago) - "
-                    f"see the watch line above; then start the guard: dingo-pack watch guard --every {every:g}")
+        age, phase, _ = watch_scan_age(pid, st)
+        if age > watch_stale_limit(st):
+            what = "last scan" if phase == "scanning" else "started, no scan yet,"
+            return (f"{head}. The watch itself is STUCK too (pid {pid}, {what} {age / 60:.1f} min ago) - "
+                    f"see the watch line above; then start the guard: dingo-pack watch guard --loop --every {every:g}")
         return (f"{head}. The watch itself is running (pid {pid}, scan {age:.0f} s ago) - leave it; start the "
-                f"guard again: dingo-pack watch guard --every {every:g} (or `guard --once` from cron)")
+                f"guard again: dingo-pack watch guard --loop --every {every:g} (or `guard --once` from cron)")
     return (f"{head}. The watch itself is not running either - start it: dingo-pack watch --daemon, "
-            f"then the guard: dingo-pack watch guard --every {every:g}")
+            f"then the guard: dingo-pack watch guard --loop --every {every:g}")
 
 
 def watch_summary_lines():
     pid, st = watch_running()
     lines = []
+    phase = None
     if pid:
-        age = now() - st.get("t", 0)
+        age, phase, since = watch_scan_age(pid, st)
         interval = float(st.get("interval") or 2)
-        if age > max(3 * interval, 120):
+        bt = boot_time()
+        if phase == "starting":
+            # 12-15: a watch the cron guard started a minute after boot, still in its first scan, read as
+            # "STUCK? running (pid <the previous boot's watch>) ... 565 min ago" and was restarted by hand.
+            old = (f"; the last status ({hhmm(st.get('t'))}, pid {st.get('pid')}) is from before this machine "
+                   f"started at {hhmm(bt)}" if st.get("t") and bt and float(st["t"]) < bt else "")
+            if age > watch_stale_limit(st):
+                lines.append(f"watch: STUCK? pid {pid} holds the lock since {hhmm(since)} ({age / 60:.1f} min) but "
+                             f"has not finished its first scan{old}. It is probably blocked on a process stuck in "
+                             f"the kernel - see `dingo-pack stuck`; the guard replaces it, or by hand: "
+                             f"`dingo-pack watch stop` then `--daemon`.")
+            else:
+                lines.append(f"watch: starting (pid {pid}, started {age:.0f} s ago, first scan not written yet{old}) "
+                             f"- nothing to do")
+        elif age > watch_stale_limit(st):
             # The guard cannot report its own hang; a stale timestamp is the external heartbeat.
             lines.append(f"watch: STUCK? running (pid {pid}) but its last scan was {age / 60:.1f} min ago "
                          f"(every {interval:g} s). It is probably blocked on a process stuck in the kernel - "
@@ -6811,6 +7003,7 @@ def watch_summary_lines():
         else:
             lines.append(f"watch: running (pid {pid}, scan {age:.0f} s ago, level {st.get('level')}"
                          f"{', dry run' if st.get('dry_run') else ''})")
+    if pid and phase == "scanning":
         if (st.get("throttle") or {}).get("msg"):
             lines.append("  " + st["throttle"]["msg"])
         blocked = [b for b in st.get("blocked") or [] if not b.get("net")]
@@ -6837,7 +7030,7 @@ def watch_summary_lines():
                                                        for x in xs[:3])
                          + (f" and {len(xs) - 3} more" if len(xs) > 3 else "")
                          + " - copy the work to ~/ and run it there")
-    else:
+    elif not pid:
         rs = crash_loop_mark()
         if rs:
             lines.append(f"watch: not running - it died {len(rs.get('crashes') or [])} times within "
@@ -6850,6 +7043,10 @@ def watch_summary_lines():
             lines.append(f"watch: not running - start it: dingo-pack watch --daemon (the cron guard does within a "
                          f"minute). Its last scan ({hhmm(st.get('t'))}) was before this machine started at "
                          f"{hhmm(boot_time())}: it was off, not stuck")
+        elif st.get("t") and boot_time() and float(st["t"]) < boot_time():
+            lines.append(f"watch: not running since this machine started at {hhmm(boot_time())} (last scan "
+                         f"{hhmm(st.get('t'))}, before that) - the guard has not started it: is it installed "
+                         f"(dingo-pack watch guard --install) and is cron running? Start it: dingo-pack watch --daemon")
         else:
             lines.append("watch: not running - start it: dingo-pack watch --daemon")
     guard = read_json(os.path.join(watch_dir(), "guard.json"), {}) or {}
@@ -6873,10 +7070,10 @@ def watch_summary_lines():
         lines.append(f"  D pile-up {hhmm(ev.get('t'))} (pid {ev.get('root')}): {evidence_text(ev)}")
     elif ev.get("state") == "taking" and now() - float(ev.get("t") or 0) < 300:
         lines.append(f"  D pile-up behind pid {ev.get('root')}: taking kernel evidence now")
-    for name in (st.get("selflock") or []) if pid else []:
+    for name in (st.get("selflock") or []) if phase == "scanning" else []:
         lines.append(f"  self-locked: session {name} is over its cap and every one of its jobs is paused - "
                      f"it cannot recover by itself; raise the cap or stop that work")
-    for x in (st.get("stalled") or []) if pid else []:
+    for x in (st.get("stalled") or []) if phase == "scanning" else []:
         lines.append("  stalled: " + stall_text(x))
     for r in still_paused(st):
         lines.append(f"  paused pid {r['pid']} {r.get('session') or '?'} {fmt_size(r.get('rss'))} since {hhmm(r.get('t') or now())}"
@@ -6988,6 +7185,8 @@ def stop_supervisor():
     spid = rs.get("pid")
     if rs.get("state") not in ("running", "respawning") or not spid or not pid_alive(int(spid)) or not watch_identity(int(spid))[0]:
         return None
+    if float(rs.get("t") or 0) < (boot_time() or 0):
+        return None                  # the previous boot's supervisor: that pid number is someone else now
     try:
         os.kill(int(spid), signal.SIGTERM)
     except OSError:
@@ -7112,10 +7311,18 @@ def cmd_watch(args):
     if action == "status":
         pid, st = watch_running()
         if args.json:
-            print(json.dumps(dict(st, running=bool(pid)), ensure_ascii=False, default=str))
+            extra = {}
+            if pid:
+                age, phase, since = watch_scan_age(pid, st)
+                extra = {"pid": pid, "status_pid": st.get("pid"), "phase": phase, "since": since,
+                         "age_s": round(age, 1), "stuck": age > watch_stale_limit(st)}
+            print(json.dumps(dict(st, running=bool(pid), **extra), ensure_ascii=False, default=str))
             return EXIT_OK
         for line in watch_summary_lines():
             print(line)
+        pb = previous_boot_line()
+        if pb:
+            print(pb)
         if st:
             print(f"  memory available {fmt_size(st.get('avail'))} of {fmt_size(st.get('total'))}; thresholds warn / stop / kill "
                   + " / ".join(fmt_size(st.get('thresholds', {}).get(k)) for k in ('warn', 'stop', 'kill')))
@@ -7133,11 +7340,23 @@ def cmd_watch(args):
         if not pid:
             print("watch is not running")
             return EXIT_OK
+        # signal only the lock holder or a process that really is a watch: after a reboot the pid in
+        # status.json is the previous boot's watch, and that number may now be anybody's process
+        if int(pid) != (find_lock_holder(os.path.join(wd, "lock")) or 0) and not watch_identity(int(pid))[0]:
+            eprint(f"dingo-pack watch stop: the lock is held, but pid {pid} on record is not a dingo-pack watch "
+                   f"({watch_identity(int(pid))[1]}); not signalling it")
+            return 1
         os.kill(int(pid), signal.SIGTERM)
         print(f"stopped watch (pid {pid}); paused jobs stay paused - see dingo-pack watch status")
         return EXIT_OK
     if action == "guard" and (getattr(args, "install", False) or getattr(args, "uninstall", False)):
         return guard_install(remove=args.uninstall)
+    if action == "guard" and not getattr(args, "once", False) and not getattr(args, "loop", False):
+        # 12-16: an agent typed the bare command, it sat in the foreground until its 600 s timeout
+        eprint("dingo-pack watch guard: says nothing by itself and does not stay in the foreground. "
+               "From cron: watch guard --once --every 60 (install it: watch guard --install). "
+               "State: dingo-pack watch status. A guard loop in this terminal: watch guard --loop.")
+        return 2
     if action == "guard":
         # A guard cannot report its own death: if it is killed (or segfaults - a WSL machine did that
         # repeatedly) nothing restarts it and nobody notices. This loop is the
@@ -7165,9 +7384,16 @@ def cmd_watch(args):
             except OSError:
                 pass
 
+        def glog(msg):
+            # with a time: guard_cron.log is the only record of what the cron guard did after a reboot
+            eprint(f"{alert_stamp(now())} dingo-pack watch guard: {msg}")
+
         def check_once():
             pid, st = watch_running()
-            age = now() - (st.get("t") or 0)
+            if pid:
+                age, phase, _ = watch_scan_age(pid, st)
+            else:
+                age, phase = now() - float(st.get("t") or 0), None
             stale = guard_decision(pid, age, st.get("interval") or 2) == "restart"
             g["ok"], g["detail"] = True, "watch is scanning"
             rs = crash_loop_mark() or {}
@@ -7180,13 +7406,15 @@ def cmd_watch(args):
                                f"dingo-pack watch --daemon")
                 if g["logged"] != rs.get("t"):
                     g["logged"] = rs.get("t")
-                    eprint(f"dingo-pack watch guard: {g['detail']}")
+                    glog(g["detail"])
                     write_log({"t": now(), "op": "watch-guard", "ok": False, "starts": g["starts"],
                                "detail": g["detail"]})
             elif stale:
-                eprint(("dingo-pack watch guard: watch is not running; starting it" if not pid else
-                        f"dingo-pack watch guard: watch (pid {pid}) has not scanned for {age / 60:.1f} min; "
-                        f"stopping it and starting a new one"))
+                glog("watch is not running; starting it" if not pid else
+                     f"watch (pid {pid}) has not scanned for {age / 60:.1f} min; stopping it and starting a new one"
+                     if phase == "scanning" else
+                     f"watch (pid {pid}) started {age / 60:.1f} min ago and never finished its first scan; "
+                     f"stopping it and starting a new one")
                 if pid:
                     # an alert in the watch's own stream, not only a line in the guard's log
                     watch_note("watch-stuck", pid=pid, secs=round(age),
@@ -7198,9 +7426,10 @@ def cmd_watch(args):
                     # stuck on a hung mount would keep this short-lived cron process from ever exiting)
                     auto_remount(note=watch_note)           # probes only when auto_remount is on
                 except Exception as e:                   # noqa: BLE001
-                    eprint(f"dingo-pack watch guard: remount check failed: {e!r}")
-                g["ok"], g["detail"] = guard_restart(pid, st.get("t") or 0)
-                eprint(f"dingo-pack watch guard: {g['detail']}")
+                    glog(f"remount check failed: {e!r}")
+                g["ok"], g["detail"] = guard_restart(pid, st.get("t") or 0,
+                                                     timeout=float(os.environ.get("DINGO_GUARD_WAIT_S") or 20))
+                glog(g["detail"])
                 if g["ok"]:
                     g["starts"] += 1
                 write_log({"t": now(), "op": "watch-guard", "ok": g["ok"], "starts": g["starts"],
@@ -7293,8 +7522,17 @@ def cmd_watch(args):
         pid, _ = watch_running()
         eprint(f"dingo-pack watch: already running (pid {pid})")
         return 1
+    try:
+        # this watch's own start, so `status` / the guard count its first scan from here and not from a
+        # status.json the previous boot's watch left (see watch_scan_age)
+        write_atomic(started_file(), json.dumps({"pid": os.getpid(), "t": now(), "boot_id": boot_id()}))
+    except OSError:
+        pass
     fault = watch_fault_log("watch")   # noqa: F841 - kept open for faulthandler
     wc = watch_config()
+    delay_end = now() + float(os.environ.get("DINGO_WATCH_START_DELAY_S") or 0)   # self-test: a slow first scan
+    while now() < delay_end:
+        time.sleep(0.1)
     if args.interval:
         wc["interval"] = args.interval
     w = Watcher(wc, dry_run=args.dry_run, out=sys.stdout)
@@ -7463,6 +7701,7 @@ def main(argv=None):
     q.add_argument("--scans", type=int, help="stop after this many scans")
     q.add_argument("--interval", type=float, help="seconds between scans (default 2)")
     q.add_argument("--json", action="store_true")
+    q.add_argument("--loop", action="store_true", help="guard: keep checking in the foreground every --every s (cron uses --once)")
     q.add_argument("--every", type=float, help="guard: seconds between checks (default 60)")
     q.add_argument("--install", action="store_true", help="guard: add a once-a-minute guard to your crontab (not twice)")
     q.add_argument("--uninstall", action="store_true", help="guard: remove that crontab line")

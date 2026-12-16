@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""开-110: after the D pile-up evidence, dingo says one of three things on who's first line and in the alert:
+"""After the D pile-up evidence, dingo says one of three things on who's first line and in the alert:
 no lock holder (restart WSL), the holder (pid, command, state, can it be killed), or not sure.
 Fake /proc and fake evidence directories only; no root, no real D.
-  python3 selftest_d110.py [path/to/bin/dingo-pack]
+  python3 selftest_pileup_verdict.py [path/to/bin/dingo-pack]
 """
 import importlib.machinery, importlib.util, json, os, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d110-")
+BASE = tempfile.mkdtemp(prefix="dingo-pileup-verdict-")
 PROC = os.path.join(BASE, "proc")
 os.environ["DINGO_FAKE_PROC"] = PROC
 os.environ["DINGO_HOME"] = os.path.join(BASE, "state")

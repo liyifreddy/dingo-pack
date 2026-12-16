@@ -248,7 +248,17 @@ dingo-pack session --name X --max 8G -- claude ...   # an agent session with a n
 Der Guard hat keinen Supervisor über sich. Starte ihn jede Minute per cron oder systemd-Timer, damit ein toter Watchdog neu gestartet wird:
 `* * * * * ~/.local/bin/dingo-pack watch guard --once --every 60`. `--every` muss zur tatsächlichen Periode passen: Der Guard
 wird als STALE angezeigt, sobald seine letzte Prüfung älter ist als max(3 x every, 5 min); eine Periode, die genau dieser Grenze entspricht (z. B. alle
-5 Minuten bei Standard 60), würde bei jedem Tick STALE anzeigen.
+5 Minuten bei Standard 60), würde bei jedem Tick STALE anzeigen. `watch guard` ohne `--once` und ohne `--loop`
+sagt, wohin (`--once` aus cron, `watch status` für den Zustand), und endet mit Exit 2; ein Guard, der im Vordergrund
+weiter prüft, ist `watch guard --loop --every 60`.
+
+Nach einem Neustart ist nichts von Hand zu tun: Der erste cron-Lauf des Guards startet den Watch. Bis sein erster
+Scan vorliegt, zeigen `watch status` / `who` `watch: starting (pid N, started S s ago …)` mit dem Prozess, der die
+Sperre hält, nicht die pid des vorigen Starts; STUCK heißt, dass der Watch dieses Starts seit max(3 x Intervall,
+2 min) nicht gescannt hat oder seinen ersten Scan in dieser Zeit nicht beendet hat. Die `BOOT`-Zeile in `who` /
+`watch status` sagt auch, wie der vorige Start endete, gelesen aus dem Ende von `journalctl -b -1`: Kernel-Absturz
+(Zeit und die Zeile `kernel BUG` / `Kernel panic` / `Oops`; unter WSL auch die Namen der `%TEMP%\wsl-crashes\`-Dumps
+aus dieser Zeit), normales Herunterfahren oder unbekannt (Journal nicht lesbar oder keine der beiden Zeilenarten).
 
 Stürzt der Watch ab, sagt er es und startet sich bis zu einer Grenze selbst neu:
 

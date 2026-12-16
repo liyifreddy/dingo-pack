@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""开-103: the watch itself stuck in the kernel; a watch that holds no directory; reads that would make the
+"""The watch itself stuck in the kernel; a watch that holds no directory; reads that would make the
 watch a stuck reader itself.
 
   - guard: the watch on record holds the lock and is in D -> do not wait for it: move the lock aside,
@@ -11,17 +11,45 @@ watch a stuck reader itself.
     (the refusal is logged by reading the target's command line, which blocks behind it); scope 0: read.
   Fakes only: a fake /proc (D is a line in a file; the memory files of a D process are FIFOs, checked
   afterwards that nobody opened them) and a fake wsl.exe. No real process is put in D. About 30 processes.
-  python3 selftest_d103.py [path/to/bin/dingo-pack]
+  python3 selftest_watch_kernel_stuck.py [path/to/bin/dingo-pack]
 """
 import json, os, signal, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "bin", "dingo-pack"))
-BASE = tempfile.mkdtemp(prefix="dingo-d103-")
+BASE = tempfile.mkdtemp(prefix="dingo-kstuck-")
 FAKEBIN = os.path.join(BASE, "bin")
 os.makedirs(FAKEBIN)
 CALLS = os.path.join(BASE, "wsl-calls.jsonl")
 res = []
+
+def sweep_watches():
+    """Stop every watch / respawn supervisor this test's state directories name (a guard run may have
+    started one, and with a fake /proc 'watch stop' cannot see the real lock holder): SIGKILL the pids in
+    their respawn.json / status.json / started.json whose command line is this tool's watch. Supervisors
+    first, so none starts a new child."""
+    import glob as _g
+    pids = []
+    for name in ("respawn.json", "status.json", "started.json"):
+        for f in _g.glob(os.path.join(BASE, "*", "state", "watch", name)):
+            try:
+                d = json.load(open(f))
+            except (OSError, ValueError):
+                continue
+            pids += [int(d[k]) for k in ("pid", "child") if str(d.get(k) or "").isdigit()]
+    for pid in dict.fromkeys(pids):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cl = fh.read().split(b"\0")
+        except OSError:
+            continue
+        if TOOL.encode() in cl and b"watch" in cl:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 KILL = []          # real pids this test started, killed at the end
 
 
@@ -59,9 +87,9 @@ def env(home, cfg=None, **kw):
     with open(cpath, "w") as f:
         json.dump(cfg or {}, f)
     e.update(DINGO_HOME=os.path.join(home, "state"), DINGO_CONFIG=cpath,
-             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu-24.04",
+             DINGO_CLAUDE_HOME=os.path.join(home, "claude"), WSL_DISTRO_NAME="Ubuntu",
              PATH=FAKEBIN + os.pathsep + e.get("PATH", ""), DINGO_FAKE_WSL="1", DINGO_FAKE_WSLCONFIG="",
-             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="d103-none",
+             DINGO_PROBE_TIMEOUT_S="1", DINGO_SCOPE_TAG="kstuck-none",
              DINGO_FAKE_MOUNTS=os.path.join(BASE, "nomounts"))
     e.update(kw)
     return e
@@ -327,6 +355,7 @@ try:
     if os.geteuid() == 0:
         print("(running as root: attach reads are allowed, the scope-1 case above is the non-root one)")
 finally:
+    sweep_watches()
     for pid in KILL:
         try:
             os.kill(pid, signal.SIGKILL)
