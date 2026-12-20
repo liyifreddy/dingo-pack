@@ -168,6 +168,7 @@ dingo-pack top                                            # 每个 session 用�
 - 不是一条 shell 命令的重活（agent 自己的审查、一批子 agent），用租约：`dingo-pack lease --mem 3G --for 45m`，做完 `dingo-pack release`。agent 退出时租约也会自动放掉。
 - **名额不是固定个数**：默认不设上限个数，能放几件由内存和 CPU 定——申报的 `--mem` 放得进「可用 − 已承诺给在跑的 − 余量」就放，放不下就排队；每件按 `--threads` 占 CPU 名额，CPU 名额 = 核数。`who` 会写「现在还能放几件、按什么算的」。要钉死个数：配置 `"slots": N` 或 `DINGO_SLOTS`；余量：`"reserve"` 或 `DINGO_RESERVE`（默认 max(1 GB, 内存的 10 %)）。
 - **慢盘**：能把数据拷到 WSL 本地盘（`~/`、`/tmp`）上跑的，先拷过去跑，结果再写回；非在 `/mnt/…` 上大量读写不可的，走 `run --io`。
+- **排队时会说明情况**：一开始打一行，之后每 60 秒一行（`"queue_note_s": N` 或 `DINGO_QUEUE_NOTE_S`；0 = 只打开头那行）：排第几、前面几个在等、谁占着名额、从几点开始、大概多久能轮到。时间按同一条命令或同一个脚本最近几次的用时估；没有可比的记录就写 `cannot estimate`。`who` 里每条道也看得到这些。
 
 ### 强制：不走 dingo 的重活直接拦下（Claude Code）
 

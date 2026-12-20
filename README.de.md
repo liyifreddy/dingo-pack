@@ -218,6 +218,10 @@ dingo-pack top                                            # memory by session
   (Standard max(1 GB, 10 % des RAM)).
 - **Langsame Platten:** Lassen sich die Daten auf die lokale Platte kopieren (`~/`, `/tmp`), kopiere sie und arbeite
   dort; andernfalls nutze `run --io` für Massenlesen und -schreiben auf `/mnt/...`.
+- **Wer wartet, meldet sich:** eine Zeile sofort, danach alle 60 s (`"queue_note_s": N` /
+  `DINGO_QUEUE_NOTE_S`; 0 = nur die erste): der Platz in der Queue, wer den Slot seit wann hält und wann
+  ungefähr einer frei wird, geschätzt nach früheren Läufen desselben Befehls oder Skripts. Ohne vergleichbare
+  Läufe steht dort `cannot estimate`. `who` zeigt dasselbe für jede Spur.
 
 ### Erzwingen (Claude Code)
 

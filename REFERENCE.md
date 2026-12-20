@@ -49,6 +49,11 @@ Queue (0.2): slots go first come first served; memory / CPU admission is seriali
 lock. A job that fits may go ahead of one waiting for memory, at most 3 times
 (`DINGO_BACKFILL_MAX`); after that everybody waits for it. The default estimate is 1G; after
 60 s (`DINGO_PEAK_AFTER_S`) a running job is counted at 1.2 x its measured peak.
+A queued job prints its place, the slot holders and an estimate at once and then every 60 s
+(`queue_note_s` / `DINGO_QUEUE_NOTE_S`, 0 = only the first line). The estimate is the median of the
+last 5 successful runs (from `log.jsonl`) of the same command in the same directory, or of at least 2
+of the same script / module; `cannot estimate` when there are none, they are far apart, the holder
+is paused or past its usual time. The order shown is by arrival, as approximate as the queue itself.
 
 Board (0.3): `board [--json] [--html PATH] [--watch S] [--stale-h H]`. Per session: name,
 state (self-report or guessed), box (`box\d+` in the status line), expected finish, flags,

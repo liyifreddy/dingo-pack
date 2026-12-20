@@ -2587,6 +2587,13 @@ def t_guard_flags_boot_end(E):
                        text=True, timeout=240, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
     check("guard flags / how the previous boot ended: selftest_guard_flags_boot_end.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
 
+def t_queue_notes(E):
+    """A queued job says its place, who holds the slot and an honest estimate; who shows the same."""
+    r = subprocess.run([PY, os.path.join(HERE, "selftest_queue_notes.py"), E.tool], capture_output=True,
+                       text=True, timeout=240, env={k: v for k, v in os.environ.items() if not k.startswith("DINGO_")})
+    check("queue notes: selftest_queue_notes.py all pass", r.returncode == 0, (r.stdout[-600:], r.stderr[-300:]))
+
+
 def t_read_cache(E):
     """R2-P1-2: a timed-out read must never be dropped from the cache while its reader may still be
     blocked. At the cap, open nothing new and answer unknown instead of buying more readers."""
@@ -3135,7 +3142,7 @@ TESTS = [t_names_cards, t_queue, t_claims, t_claim_freeform, t_claim_release, t_
          t_lease, t_roster, t_hook, t_local_state,
          t_stuck_threshold, t_hint_readonly]
 TESTS += [t_guard_stale_text, t_stall_last_line]
-TESTS += [t_watch_faulthandler, t_watch_respawn, t_watch_odd_errors, t_stuck_heavy, t_guard_exit_note]
+TESTS += [t_watch_faulthandler, t_watch_respawn, t_watch_odd_errors, t_stuck_heavy, t_guard_exit_note, t_queue_notes]
 
 # Two tiers (11-25: the whole suite once started ~22 000 processes in a minute on a WSL whose
 # kernel already had 270 in D, the minute before it went down). The quick tier (the default, what
@@ -3147,7 +3154,8 @@ QUICK = {"t_claims", "t_claim_freeform", "t_claim_review", "t_probe_readonly", "
          "t_grandchild", "t_hint", "t_exitcodes", "t_fits", "t_memory_liar", "t_kernel_stuck",
          "t_cleanup_race", "t_read_cache", "t_selflock_gate", "t_local_state", "t_stuck_threshold",
          "t_hint_readonly", "t_guard_stale_text", "t_stall_last_line", "t_watch_faulthandler",
-         "t_watch_odd_errors", "t_boot_watch_start", "t_guard_flags_boot_end"}
+         "t_watch_odd_errors", "t_boot_watch_start", "t_guard_flags_boot_end",
+         "t_queue_notes"}
 
 
 def run_all(base, tool, only=None, full=True):
@@ -3175,7 +3183,9 @@ MUTANTS = [
     ("slot lock result ignored", "                if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):\n                    continue",
      "                if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):\n                    self.fd, self.index = os.open(self.slot_path(i), os.O_RDWR), i\n                    return True", ["t_slots"]),
     ("off-by-two slot count", "        for i in range(self.n):", "        for i in range(self.n + 2):", ["t_slots"]),
-    ("no queue lock (no FIFO)", "            self._lock_queue(deadline)\n", "", ["t_fifo"]),
+    ("no queue lock (no FIFO)", "                self._lock_queue(deadline)\n", "", ["t_fifo"]),
+    ("queue: only the first in line speaks", "                notes = None if quiet else QueueNotes(self.lane, self.n, t0)\n                self._lock", "                self._lock", ["t_queue_notes"]),
+    ("queue: estimate from runs far apart", "            if max(v) > 3 * min(v) and max(v) - min(v) > 30:", "            if False:", ["t_queue_notes"]),
     ("promised memory not counted", "        used = tree_rss(jp, table) if jp else 0\n        unmet += max(0, commitment(h) - used)\n    need = est + reserve",
      "        unmet += 0\n    need = est + reserve", ["t_memory_pack"]),
     ("no memory admission", "            ok, why = admit(est, reserve, exclude=(self.lane, self.index), n=self.n)",

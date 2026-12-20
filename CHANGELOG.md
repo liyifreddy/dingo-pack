@@ -1,5 +1,12 @@
 # 更新记录 / Changelog
 
+## Unreleased
+
+- **A queued job says who is ahead and how long it may take.** Only the first in line used to print anything ("all 1 slots busy"); everyone behind it sat silent in the queue lock. Now every queued `run` / `lease` prints one line at once and then every 60 s (`queue_note_s` / `DINGO_QUEUE_NOTE_S`; 0 = only the first line): its place, how many wait ahead, who holds the slots (session, first 60 characters of the command, since when, for how long) and when a slot may come. The estimate uses the last 5 successful runs of the same command, or at least 2 of the same script or module with other arguments; with no such runs, runs far apart, a paused job or one already past its usual time it says `cannot estimate`. A job waiting for memory names the running jobs too. Getting a slot at once still prints nothing.
+- **`who`, `watch status` and the overview show the queue per lane.** `who` gives each holder's start time, the number waiting per lane, and each waiting job's place and estimate (`--json`: `lanes.<lane>.waiting`, `position` in `waiting`); `watch status` has one line per lane in use.
+- **The log keeps two short hashes per run** (`same`: command + directory, `kind`: script or module) to find comparable runs; runs logged before this version are not used for estimates.
+- Self-test: `selftest_queue_notes.py`, run from `t_queue_notes` in the quick tier.
+
 ## 0.5.10 · 2026-12-16
 
 - **Self-tests named by what they test.** `selftest_d091.py` → `selftest_drop_pileup_boot.py`, `d092` → `selftest_d_age_status_lines.py`, `d093` → `selftest_remount.py`, `d094` → `selftest_lone_lock_alarms.py`, `d100` → `selftest_shutdown_not_dropout.py`, `d103` → `selftest_watch_kernel_stuck.py`, `d109` → `selftest_pileup_holder_evidence.py`, `d110` → `selftest_pileup_verdict.py`, `d142` → `selftest_boot_watch_start.py`, `d143` → `selftest_guard_flags_boot_end.py`; older entries below keep the old names.

@@ -647,6 +647,224 @@ def capacity(cfg, avail, reserve, prom, n, held, ct, cu, dm):
             "limiting": limiting, "basis": basis}
 
 
+# ---------------------------------------------------------------- who is ahead in a queue, and for how long
+
+def queue_note_s(cfg=None):
+    """Seconds between two "still queued" lines; 0 = only the opening one."""
+    v = os.environ.get("DINGO_QUEUE_NOTE_S")
+    if v is None:
+        v = (cfg if cfg is not None else config()).get("queue_note_s", 60)
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 60.0
+    return v if 0 <= v < float("inf") else 60.0
+
+
+INTERPRETER = re.compile(r"^(python|pypy|bash|sh|zsh|dash|ksh|node|ruby|perl|Rscript)[\d.]*$")
+
+
+def cmd_keys(cmd, cwd):
+    """Short hashes that find earlier runs in the log: "same" = this very command in this directory,
+    "kind" = the same script or module with any arguments. No "kind" for inline code and plain
+    programs: two `find` or `cp` calls say nothing about each other."""
+    import hashlib                   # here, not at the top: every hook call starts this program
+
+    def h(*parts):
+        return hashlib.sha1("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    keys = {"same": h(cwd, *cmd)}
+    m = INTERPRETER.match(os.path.basename(cmd[0]))
+    if not m:
+        return keys
+    shell, py = m.group(1).endswith("sh"), m.group(1) in ("python", "pypy")
+    i = 1
+    while i < len(cmd):
+        a = cmd[i]
+        if not a.startswith("-"):
+            keys["kind"] = h("script", os.path.normpath(os.path.join(cwd, a)))
+            break
+        short = "" if a.startswith("--") else a[1:]
+        if py and short.endswith("m") and i + 1 < len(cmd):
+            keys["kind"] = h("module", cwd, cmd[i + 1])
+            break
+        if not short or ("c" in short if shell or py else "e" in short):
+            break                                   # inline code, stdin or a long option: do not guess
+        i += 2 if (py and short in ("W", "X")) or (shell and short.endswith("o")) else 1
+    return keys
+
+
+def run_history(tail=2 << 20):
+    """{key: [seconds, ...]} of the successful runs in the last part of the log, oldest first."""
+    out = {}
+    try:
+        with open(log_path(), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - tail))
+            lines = f.read().splitlines()[1 if size > tail else 0:]
+    except OSError:
+        return out
+    for line in lines:
+        if b'"same"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+            if r.get("op") == "run" and r.get("rc") == 0:
+                for k in ("same", "kind"):
+                    if r.get(k):
+                        out.setdefault(r[k], []).append(float(r["wall_s"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def usual_time(rec, hist):
+    """(median seconds, number of runs) of the last 5 comparable runs, or None: one run of the very same
+    command is enough, the same script with other arguments needs two, and runs far apart say nothing."""
+    for key, least in (("same", 1), ("kind", 2)):
+        v = (hist.get(rec.get(key)) or [])[-5:]
+        if len(v) >= least:
+            if max(v) > 3 * min(v) and max(v) - min(v) > 30:
+                return None
+            s = sorted(v)
+            return (s[(len(s) - 1) // 2] + s[len(s) // 2]) / 2, len(s)
+    return None
+
+
+def holder_left(h, hist):
+    """(seconds until this holder should give its slot back or None, a note for people)."""
+    t = now()
+    if h.get("op") == "waiting for memory":
+        return None, "waiting for memory"
+    if h.get("op") == "lease":
+        until = h.get("until")
+        return (max(0.0, until - t), f"lease until {hhmm(until)}") if until else (None, "lease")
+    if not h.get("job_pid"):
+        return None, "starting"
+    if (proc_stat(h["job_pid"]) or {}).get("state") == "T":
+        return None, "paused"
+    u = usual_time(h, hist)
+    if not u:
+        return None, "no comparable earlier runs"
+    left = u[0] - (t - (h.get("job_since") or h.get("since") or t))
+    usual = f"usually ~{fmt_duration(u[0])}, {u[1]} run{'s' if u[1] > 1 else ''}"
+    return (left, usual) if left > 0 else (None, usual + ", already longer")
+
+
+def waiters(lane=None):
+    """Live waiting records. Those in a lane's queue come first, in line order (the one holding the queue
+    lock, then by arrival) with "position" set; those that have a slot and wait for memory follow."""
+    ws = []
+    for p in glob.glob(os.path.join(sub_dir("waiting"), "*.json")):
+        w = read_json(p, {}) or {}
+        if pid_alive(w.get("pid"), w.get("start")) and (lane is None or w.get("lane") == lane):
+            ws.append(w)
+    ws.sort(key=lambda w: (w.get("phase") == "memory", w.get("lane") or "", not w.get("head"), w.get("since", 0)))
+    n = {}
+    for w in ws:
+        if w.get("phase") != "memory":
+            w["position"] = n[w.get("lane")] = n.get(w.get("lane"), 0) + 1
+    return ws
+
+
+def slot_eta(n, held, ahead, hist):
+    """Seconds until a slot of an n-slot lane comes to whoever stands behind `ahead`, or None when the
+    time of any job that matters is unknown."""
+    free = [holder_left(h, hist)[0] for _, h in held]
+    if None in free:
+        return None
+    free = sorted(free + [0.0] * (n - len(free)))
+    for w in ahead:
+        u = usual_time(w, hist)
+        if not u:
+            return None
+        free[0] += u[0]
+        free.sort()
+    return free[0]
+
+
+def slot_holder_text(i, h, hist):
+    t0 = h.get("job_since") or h.get("since") or now()
+    cmd = re.sub(r"^[^\s'\"]*/", "", h.get("cmd") or "")[:60]         # python3 x.py, not /long/path/to/python3 x.py
+    return (f"[{h.get('lane')}:{i}] {h.get('session', '?')}: {cmd} "
+            f"(since {time.strftime('%H:%M', time.localtime(t0))}, {fmt_duration(now() - t0)}; {holder_left(h, hist)[1]})")
+
+
+def running_text(held, hist):
+    return ("; ".join(slot_holder_text(i, h, hist) for i, h in held[:3])
+            + (f"; and {len(held) - 3} more" if len(held) > 3 else "")) or "nobody"
+
+
+def lane_lines():
+    """One line per lane in use, from the state directory only (no scan of /proc)."""
+    cfg, hist, ws, out = config(), run_history(), waiters(), []
+    for ln in LANE_DIRS:
+        held = holders(ln)
+        k = sum(1 for w in ws if w.get("lane") == ln and w.get("position"))
+        if held or k:
+            out.append(f"  {ln} slots: {len(held)} / {lane_size(ln, cfg)} held, {k} waiting · running: {running_text(held, hist)}")
+    return out
+
+
+def eta_text(eta):
+    return "cannot estimate" if eta is None else f"about {fmt_duration(eta)}"
+
+
+def queue_note(lane, n, t0, pid):
+    """The line a queued job prints: its place, who holds the slots, how long it may take."""
+    ws = [w for w in waiters(lane) if w.get("position")]
+    k = next((j for j, w in enumerate(ws) if w.get("pid") == pid), len(ws))
+    held, hist = holders(lane), run_history()
+    return (f"dingo-pack: {lane} queue: #{k + 1} in line, {k} waiting ahead, waited {fmt_duration(now() - t0)}"
+            f" · running: {running_text(held, hist)} · slot in: {eta_text(slot_eta(n, held, ws[:k], hist))}")
+
+
+def memory_note(why, t0):
+    """The line of a job that has its slot and waits for memory or CPU slots."""
+    try:
+        others = [(i, h) for i, h in holders() if h.get("pid") != os.getpid()]
+        running = running_text(others, run_history())
+    except Exception as e:                      # a broken record must not end the job that waits
+        running = f"? ({e})"
+    return (f"dingo-pack: waiting for memory: {why} · waited {fmt_duration(now() - t0)}"
+            f" · running: {running} · start in: cannot estimate")
+
+
+class QueueNotes:
+    """Prints queue_note() at once and then every queue_note_s() while the main thread is blocked in flock.
+    A thread, because a signal that interrupts flock would send us to the back of the line."""
+
+    def __init__(self, lane, n, t0):
+        import threading                  # only a job that really queues pays for this
+        self.args, self.stop = (lane, n, t0, os.getpid()), threading.Event()
+        self.every = queue_note_s()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        # the thread inherits a full signal mask: --timeout's SIGALRM and ^C must reach the main thread
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+        try:
+            self.thread.start()
+        except RuntimeError:                    # no more threads here: queue without the notes
+            self.thread = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+    def _loop(self):
+        while not self.stop.is_set():
+            try:
+                line = queue_note(*self.args)
+            except Exception as e:              # a broken record must not cost anyone their place
+                line = f"dingo-pack: {self.args[0]} queue: waited {fmt_duration(now() - self.args[2])} (no details: {e})"
+            if self.stop.is_set():
+                return
+            eprint(line)
+            if self.stop.wait(self.every or None):
+                return
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(5)
+
+
 class Slots:
     """N flock'ed slot files plus one queue lock; the head of the queue is always served next."""
 
@@ -665,8 +883,18 @@ class Slots:
     def holder_path(self, i):
         return self.slot_path(i) + ".holder"
 
-    def _lock_queue(self, deadline):
+    def _lock_queue_now(self):
+        """Take the queue lock if nobody has it; the file stays open for _lock_queue() otherwise."""
         self.qfd = os.open(os.path.join(self.dir, "queue"), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(self.qfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as e:
+            if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                return False
+            raise
+
+    def _lock_queue(self, deadline):
         if deadline is None:
             fcntl.flock(self.qfd, fcntl.LOCK_EX)
             return
@@ -711,33 +939,38 @@ class Slots:
         memory head -- can be passed at most BACKFILL_MAX times; after that everybody waits."""
         deadline = now() + timeout if timeout else None
         wpath = os.path.join(sub_dir("waiting"), f"{os.getpid()}.json")
-        write_atomic(wpath, json.dumps(dict(waiting_rec, pid=os.getpid(), since=now(), phase="queue")))
         t0 = now()
-        noted = 0.0
+        wrec = dict(waiting_rec, lane=self.lane, pid=os.getpid(), start=proc_start(os.getpid()), since=t0, phase="queue")
+        write_atomic(wpath, json.dumps(wrec))
+        notes = None
         try:
-            self._lock_queue(deadline)
+            if not self._lock_queue_now():
+                notes = None if quiet else QueueNotes(self.lane, self.n, t0)
+                self._lock_queue(deadline)
+            write_atomic(wpath, json.dumps(dict(wrec, head=True)))
             while not self._try_slot():
                 if deadline and now() > deadline:
                     raise Deadline()
-                if not quiet and now() - noted > 60:
-                    eprint(f"dingo-pack: all {self.n} slots busy; waiting ({int(now() - t0)} s)")
-                    noted = now()
+                if not quiet and notes is None:
+                    notes = QueueNotes(self.lane, self.n, t0)
                 time.sleep(0.2)
+            if notes:
+                notes.close()
             t1 = now()
-            write_atomic(wpath, json.dumps(dict(waiting_rec, pid=os.getpid(), since=t0, phase="memory")))
+            write_atomic(wpath, json.dumps(dict(wrec, phase="memory")))
             self.write_holder(dict(waiting_rec, pid=os.getpid(), start=proc_start(os.getpid()), since=now(),
                                    op="waiting for memory"))
             os.close(self.qfd)          # the next in line may take the next slot meanwhile
             self.qfd = None
-            noted = 0.0
+            noted, every = None, queue_note_s()
             while True:
                 ok, why = self._admit_step(est, reserve)
                 if ok:
                     break
                 if deadline and now() > deadline:
                     raise Deadline()
-                if not quiet and now() - noted > 60:
-                    eprint(f"dingo-pack: waiting for memory: {why}")
+                if not quiet and (noted is None or (every and now() - noted >= every)):
+                    eprint(memory_note(why, t1))
                     noted = now()
                 time.sleep(float(os.environ.get("DINGO_MEM_POLL_S", "2")))
             return t1 - t0, now() - t1
@@ -746,6 +979,8 @@ class Slots:
             self.release()
             raise
         finally:
+            if notes:
+                notes.close()
             try:
                 os.unlink(wpath)
             except OSError:
@@ -1019,9 +1254,11 @@ def cmd_run(args):
     who = session_label(args)
     rec = {"t": now(), "op": "run", "lane": lane, "threads": threads, "session": who, "cmd": cmd_summary(cmd), "est": est,
            "limit": limit, "tree_limit": tree, "host": socket.gethostname()}
+    keys = cmd_keys(cmd, os.getcwd())
+    rec.update(keys)
     try:
         slot_wait, mem_wait = slots.acquire(est, reserve, args.timeout,
-                                            {"session": who, "cmd": rec["cmd"], "est": est, "threads": threads})
+                                            dict(keys, session=who, cmd=rec["cmd"], est=est, threads=threads))
     except Deadline:
         rec.update(rc=EXIT_TIMEOUT, error="timeout waiting for a slot / memory")
         write_log(rec)
@@ -1056,7 +1293,7 @@ def cmd_run(args):
         return 127
     holder = {"session": who, "op": "run", "cmd": rec["cmd"], "est": est, "threads": threads, "pid": os.getpid(),
               "start": proc_start(os.getpid()), "job_pid": child.pid, "since": t_start, "job_since": t_start,
-              "limit": limit, "tree_limit": tree, "peak": 0}
+              "limit": limit, "tree_limit": tree, "peak": 0, **keys}
     slots.write_holder(holder)
     peak_written = 0.0
 
@@ -1249,11 +1486,9 @@ def status_info(args=None):
     cap = capacity(cfg, avail, reserve, prom, lanes["heavy"]["n"], lanes["heavy"]["held"], ct, cu, dm)
     k = cap["n"]
     la, nc = loadavg(), n_cpus()
-    waiting = []
-    for p in glob.glob(os.path.join(sub_dir("waiting"), "*.json")):
-        w = read_json(p, {}) or {}
-        if pid_alive(w.get("pid")):
-            waiting.append(w)
+    waiting = waiters()
+    for ln in lanes:
+        lanes[ln]["waiting"] = sum(1 for w in waiting if w.get("lane") == ln and w.get("position"))
     rows = []
     for i, h in hs:
         pid = h.get("job_pid") or h.get("pid")
@@ -1263,6 +1498,27 @@ def status_info(args=None):
             "total": total, "avail": avail, "reserve": reserve, "promised": prom,
             "default_mem": dm, "suggest_parallel": k, "capacity": cap, "holders": rows, "waiting": waiting,
             "ghosts": ghost_summary()}
+
+
+def queued_text(lane):
+    return f" ({lane['waiting']} waiting)" if lane.get("waiting") else ""
+
+
+def waiting_lines(waiting, held, lanes):
+    """One line per waiting job: its place in its lane's queue and when a slot may come, or "for memory"."""
+    hist, out = run_history() if waiting else {}, []
+    for w in waiting:
+        ln = w.get("lane")
+        head, tail = f"  memory [{ln or '?'}]", ""
+        if w.get("position"):
+            head = f"  queue #{w['position']} [{ln or '?'}]"
+            if ln in lanes:
+                ahead = [x for x in waiting if x.get("lane") == ln and x.get("position", w["position"]) < w["position"]]
+                mine = [(i, h) for i, h in held if h.get("lane") == ln]
+                tail = f"  slot in: {eta_text(slot_eta(lanes[ln]['n'], mine, ahead, hist))}"
+        out.append(f"{head} {w.get('session', '?'):<18} waiting {int(now() - w.get('since', now()))} s "
+                   f"for {w.get('phase')}{tail}  est {fmt_size(w.get('est'))}  {w.get('cmd', '')}")
+    return out
 
 
 def cmd_who(args):
@@ -1286,7 +1542,8 @@ def cmd_who(args):
     table = proc_table()
     held = holders()
     L = info["lanes"]
-    print(f"slots: {L['heavy']['held']} / {L['heavy']['n']} heavy, {L['io']['held']} / {L['io']['n']} io, "
+    print(f"slots: {L['heavy']['held']} / {L['heavy']['n']} heavy{queued_text(L['heavy'])}, "
+          f"{L['io']['held']} / {L['io']['n']} io{queued_text(L['io'])}, "
           f"CPU {info['cpu']['used']} / {info['cpu']['total']} "
           f"· memory available {fmt_size(avail)} of {fmt_size(total)} "
           f"· promised {fmt_size(info['promised'])} · reserve {fmt_size(reserve_bytes(cfg))}")
@@ -1295,16 +1552,11 @@ def cmd_who(args):
         rss = tree_rss(pid, table) if pid else None
         extra = f" until {hhmm(h['until'])}" if h.get("until") else ""
         print(f"  [{h['lane']}:{i}] {h.get('session', '?'):<18} {h.get('op', '?'):<5} {int(now() - h.get('since', now()))} s"
+              f" since {hhmm(h.get('since'))}"
               f"  est {fmt_size(h.get('est'))} now {fmt_size(rss)}{extra}  {h.get('cmd', '')}")
-    waiting = []
-    for p in glob.glob(os.path.join(sub_dir("waiting"), "*.json")):
-        w = read_json(p, {}) or {}
-        if pid_alive(w.get("pid")):
-            waiting.append(w)
-    for k, w in enumerate(sorted(waiting, key=lambda w: w.get("since", 0)), 1):
-        print(f"  queue #{k} {w.get('session', '?'):<18} waiting {int(now() - w.get('since', now()))} s "
-              f"for {w.get('phase')}  est {fmt_size(w.get('est'))}  {w.get('cmd', '')}")
-    if not held and not waiting:
+    for line in waiting_lines(info["waiting"], held, L):
+        print(line)
+    if not held and not info["waiting"]:
         print("  (nobody)")
     cap = info["capacity"]
     print(f"room now: {cap['n']} more heavy job(s) of {fmt_size(info['default_mem'])} / {DEFAULT_THREADS['heavy']} threads"
@@ -5440,10 +5692,12 @@ def cmd_overview(args):
           f" · reserve {fmt_size(info['reserve'])}")
     print(f"cpu     {info['cpu']['used']} / {info['cpu']['total']} slots · load {info['load']} on {info['ncpu']} cores"
           + ("  ⚠ overloaded" if info["overloaded"] else ""))
-    print(f"slots   heavy {L['heavy']['held']} / {L['heavy']['n']} · io {L['io']['held']} / {L['io']['n']}"
+    print(f"slots   heavy {L['heavy']['held']} / {L['heavy']['n']}{queued_text(L['heavy'])} · io {L['io']['held']} / {L['io']['n']}{queued_text(L['io'])}"
           f" · {len(info['waiting'])} waiting · ghosts {g.get('n', '?')} ({fmt_size(g.get('pss'))})")
     for h in info["holders"]:
-        print(f"  [{h['lane']}:{h['slot']}] {h.get('session', '?'):<20} {h.get('cmd', '')[:50]}")
+        print(f"  [{h['lane']}:{h['slot']}] {h.get('session', '?'):<20} since {hhmm(h.get('since'))}  {h.get('cmd', '')[:50]}")
+    for line in waiting_lines(info["waiting"], [(h["slot"], h) for h in info["holders"]], L):
+        print(line)
     print(f"\nsessions ({len(alive)} alive)")
     for s in alive:
         st, guessed = state_of(s)
@@ -7323,6 +7577,8 @@ def cmd_watch(args):
         pb = previous_boot_line()
         if pb:
             print(pb)
+        for line in lane_lines():
+            print(line)
         if st:
             print(f"  memory available {fmt_size(st.get('avail'))} of {fmt_size(st.get('total'))}; thresholds warn / stop / kill "
                   + " / ".join(fmt_size(st.get('thresholds', {}).get(k)) for k in ('warn', 'stop', 'kill')))

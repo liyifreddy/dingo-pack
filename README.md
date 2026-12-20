@@ -218,6 +218,10 @@ dingo-pack top                                            # memory by session
   (default max(1 GB, 10 % of RAM)).
 - **Slow disks:** if the data can be copied to the local disk (`~/`, `/tmp`), copy it and work
   there; otherwise use `run --io` for bulk reads and writes on `/mnt/...`.
+- **While it queues, a job says so:** one line at once, then every 60 s (`"queue_note_s": N` /
+  `DINGO_QUEUE_NOTE_S`; 0 = only the first): its place in line, who holds the slot and since when,
+  and when a slot may come, judged by earlier runs of the same command or script. Without
+  comparable runs it says `cannot estimate`. `who` shows the same for every lane.
 
 ### Enforce it (Claude Code)
 
